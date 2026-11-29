@@ -3469,7 +3469,8 @@ impl ConversationView {
             .items_center()
             .gap(px(space::XS))
             .px(px(space::S))
-            .min_h(px(size::LIST_ITEM))
+            // 摘要行比普通列表项矮一档：它夹在两段正文之间，太高会把上下拉开。
+            .min_h(px(size::CONTROL_XS))
             .cursor_pointer()
             .relative()
             .hover_fill(&p, radius::LG, false)
@@ -3502,7 +3503,8 @@ impl ConversationView {
                 cx,
             ));
         // 标题只占自己的宽度（悬停底色贴着文字）；展开的内容撑满整行，减去左边的缩进。
-        let mut column = v_flex().gap(px(space::XS)).child(h_flex().child(header));
+        // 上下各收一点，抵掉一部分列表统一的行间距，让摘要行和前后的正文靠得近一些。
+        let mut column = v_flex().my(px(-space::XS)).gap(px(space::XS)).child(h_flex().child(header));
         if group.expanded {
             let items = group.items.iter().enumerate().map(|(item, entry)| match entry {
                 WorkItem::Thinking(thought) => div()
@@ -3520,8 +3522,9 @@ impl ConversationView {
                     .into_any_element(),
                 WorkItem::Tool(tool) => div().w_full().child(self.render_tool(index, item, tool, window, cx)).into_any_element(),
             });
-            column = column
-                .child(v_flex().gap(px(space::S)).ml(px(space::S)).pl(px(space::M)).border_l_2().border_color(p.border).children(items));
+            let body = v_flex().gap(px(space::S)).ml(px(space::S)).pl(px(space::M)).border_l_2().border_color(p.border).children(items);
+            // 展开时淡入并从上方轻移到位；收起即时。元素 id 不变：收起时元素移除，下次展开重新播放。
+            column = column.child(motion::Entrance::new(motion::BASE).from(Edge::Top, motion::NUDGE).play(body, ("work-body", index)));
         }
         column.into_any_element()
     }
