@@ -19,7 +19,7 @@ default-members = [
 ]
 
 [workspace.package]
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/EPLCX/dshr"
@@ -53,7 +53,6 @@ grep-regex = "0.1.14"
 grep-searcher = "0.1.17"
 gpui-kit = "0.9.1"
 ignore = "0.4.34"
-regex = "1.13.1"
 similar = "3.2.1"
 keyring = "4.2.0"
 rust-i18n = "4.2.4"
