@@ -38,7 +38,8 @@ async fn timers_globals_and_modules() {
             let ticks = 0;
             const interval = setInterval(() => { ticks++; if (ticks === 3) clearInterval(interval); }, 2);
             await Promise.all([
-              new Promise((resolve) => setTimeout(resolve, 40)),
+              // 给 2ms 的 interval 足够的轮次：CI 上单轮事件循环可能被拉到几十毫秒。
+              new Promise((resolve) => setTimeout(resolve, 500)),
               new Promise((resolve) => queueMicrotask(resolve)),
             ]);
             const bytes = new TextEncoder().encode("héllo 😀");

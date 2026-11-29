@@ -186,7 +186,7 @@ async fn bundled_mcp_servers_need_a_grant_per_launch() {
         .iter()
         .rev()
         .find(
-            |launch| matches!(launch, dshr_mcp::Launch::Command { args, .. } if args[0].ends_with("server.js") && args[0].contains("srv")),
+            |launch| matches!(launch, dshr_mcp::Launch::Command { args, .. } if args.first().is_some_and(|arg| arg.ends_with("server.js") && arg.contains("srv"))),
         )
         .cloned()
         .unwrap();
