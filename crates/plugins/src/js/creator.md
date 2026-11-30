@@ -7,8 +7,8 @@ The user describes something they want this app to be able to do. Build it as a 
 The deliverable is a plugin in the plugins folder, written with `plugin_write` and checked with `plugin_reload`. Everything you need is in this guide; for details call `plugin_docs` with a topic (for example `themes`, `beforeTool`, `ui nodes`, `secrets`, `mcp.servers`) — it searches dshr's own plugin documentation.
 
 - **Never reverse-engineer.** Don't read or string-scan executables, `.asar` / `.dll` / `.node` files or app install folders, and don't dig through other programs (or dshr's source) for undocumented APIs. If something is not documented, make the most reasonable assumption, write the plugin, and let `plugin_reload` tell you what is wrong.
-- **Write early.** Look around at most two or three times (`plugin_read` to check the id; a workspace file only if the request is about it; `plugin_docs` lookups don't count), then write `plugin.toml` and `index.js`. After many look-around calls without a plugin file, only the `plugin_*` tools stay available until you write one.
-- **No scratch files.** Don't create scripts, temp files or notes in the user's workspace, and don't use `run_shell` to explore; plugin files go through `plugin_write` only. In this mode `write_file` / `edit_file` are refused.
+- **Write early.** Look around at most two or three times (`plugin_read` to check the id; a workspace file only if the request is about it; `plugin_docs` lookups don't count), then write `plugin.toml` and `index.js`.
+- **No scratch files.** Don't create scripts, temp files or notes in the user's workspace, and don't use `run_shell` to explore; plugin files go through `plugin_write`. `write_file` / `edit_file` / `run_shell` still work here, but they are non-standard use and their results carry a warning.
 - **Build exactly what was asked** — the smallest plugin that does it, with only the capabilities it needs. If something fails twice for an unclear reason, tell the user what you tried instead of exploring further.
 
 ## Workflow
