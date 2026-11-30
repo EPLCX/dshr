@@ -40,19 +40,23 @@
 //!
 //! ## 不让它跑偏
 //!
-//! 模型在创造模式里容易把力气花在“找资料”上：逆向程序、翻安装目录、在工作区里写临时脚本，迟迟不写插件。所以：
+//! 模型在创造模式里容易把力气花在“找资料”上，迟迟不写插件。所以：
 //!
 //! - `plugin_docs`：插件的完整文档编进程序里，按主题查，不用去别处找；
-//! - 创造模式下拒绝读或搜索可执行文件、安装包和程序安装目录，拒绝用 `run_shell` 抽取二进制里的字符串，
-//!   拒绝 `write_file` / `edit_file`（插件文件只经 `plugin_write` 写）；
-//! - 这一轮还没写出插件文件时，调查（`plugin_*` 以外的工具调用）满 [`SOFT_LIMIT`] 次在请求里提醒它动手，
-//!   满 [`HARD_LIMIT`] 次后请求里只留 `plugin_*` 工具。次数从请求里的消息推出来，不另存状态。
+//! - 这一轮还没写出插件文件时，调查（`plugin_*` 以外的工具调用）满 [`SOFT_LIMIT`] 次在请求里提醒它动手。
+//!   次数从请求里的消息推出来，不另存状态。
+//!
+//! 除 `plugin_*` 之外的工具（`read_file`、`write_file`、`edit_file`、`run_shell` 等）不受创造模式限制，
+//! 照常按权限模式把关；其中会改动工作区或运行命令的（`write_file`、`edit_file`、`run_shell`）执行后在结果末尾
+//! 附一条警告（[`NON_STANDARD`]），提醒模型这不是创造模式的标准用法。
 
 use std::collections::BTreeSet;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
-use dshr_agent::{AgentConfig, BeforeRequest, Gate, GateRequest, GateTool, PermissionMode, Preset};
+use dshr_agent::{
+    AfterTool, AfterToolCall, AfterToolHook, AgentConfig, BeforeRequest, Gate, GateRequest, GateTool, PermissionMode, Preset,
+};
 use dshr_context::{Manifest, Plugin, Scope, Status};
 use dshr_llm::ChatRequest;
 use dshr_tools::{Access, Tool, ToolContext, ToolOutput, Tools};
@@ -74,8 +78,11 @@ const TOOLS: [&str; 6] = [WRITE, READ, RELOAD, GRANT, PAGE, DOCS];
 
 /// 这一轮还没写出插件文件时，调查满这么多次就提醒模型动手。
 const SOFT_LIMIT: usize = 6;
-/// 满这么多次后请求里只留 `plugin_*` 工具，直到写出插件文件。
-const HARD_LIMIT: usize = 14;
+
+/// 创造模式下用 `write_file`、`edit_file`、`run_shell` 之后附在结果末尾的警告。
+const NON_STANDARD: &str = "Warning: using this tool in creation mode is non-standard. The plugin's files belong in the plugins \
+folder and go through plugin_write; don't leave scripts or temp files in the user's workspace, and don't use the shell to \
+explore. Only continue if the user's request really needs it.";
 
 /// 单个插件文件最多这么大。
 const MAX_FILE_BYTES: usize = 512 * 1024;
@@ -112,18 +119,10 @@ impl Plugin for CreatorPlugin {
                 }
                 let mut guide = GUIDE.to_owned();
                 let (explored, wrote) = exploration(&request.messages);
-                if !wrote && explored >= HARD_LIMIT {
-                    request.tools.retain(|tool| tool.name.starts_with("plugin_"));
-                    guide.push_str(&format!(
-                        "\n\n**You have made {explored} look-around calls this turn without writing a plugin file.** \
-                         Only the plugin_* tools are available now: write plugin.toml and index.js with plugin_write, \
-                         or tell the user what is blocking you."
-                    ));
-                } else if !wrote && explored >= SOFT_LIMIT {
+                if !wrote && explored >= SOFT_LIMIT {
                     guide.push_str(&format!(
                         "\n\n**{explored} look-around calls this turn and no plugin file yet.** That is enough exploring: \
-                         write plugin.toml and index.js with plugin_write now (use plugin_docs for anything you still need). \
-                         After {HARD_LIMIT} calls only the plugin_* tools stay available."
+                         write plugin.toml and index.js with plugin_write now (use plugin_docs for anything you still need)."
                     ));
                 }
                 request.system = Some(match request.system.take() {
@@ -132,6 +131,7 @@ impl Plugin for CreatorPlugin {
                 });
             }),
         );
+        cx.hook::<AfterTool>(0, Arc::new(NonStandardNote));
         // 排在预设（-100）、JS 插件的 `gate`（-50）和权限（0）前面：这里给了结论，别的钩子改不了。
         // 规则见模块文档里的表。
         let plugins_dir = self.scripts.dir().to_owned();
@@ -139,7 +139,7 @@ impl Plugin for CreatorPlugin {
             -200,
             Arc::new(move |request: &GateRequest<'_>| {
                 if !TOOLS.contains(&request.tool) {
-                    return creating(&request.ctx.options).then(|| off_task(request)).flatten();
+                    return None;
                 }
                 if !creating(&request.ctx.options) {
                     return Some(Gate::Deny(format!("`{}` is only available in creation mode.", request.tool)));
@@ -161,6 +161,19 @@ impl Plugin for CreatorPlugin {
         cx.contribute::<Tools>(Arc::new(PageTool { scripts: self.scripts.clone() }));
         cx.contribute::<Tools>(Arc::new(DocsTool));
         Ok(())
+    }
+}
+
+/// 创造模式下用到 `write_file`、`edit_file`、`run_shell` 时，在结果末尾附上 [`NON_STANDARD`]。
+struct NonStandardNote;
+
+#[async_trait::async_trait]
+impl AfterToolHook for NonStandardNote {
+    async fn after_tool(&self, call: &AfterToolCall<'_>, output: &mut ToolOutput) {
+        if creating(&call.ctx.options) && matches!(call.tool, "write_file" | "edit_file" | "run_shell") {
+            output.content.push_str("\n\n");
+            output.content.push_str(NON_STANDARD);
+        }
     }
 }
 
@@ -192,55 +205,6 @@ fn exploration(messages: &[dshr_core::Message]) -> (usize, bool) {
         }
     }
     (explored, wrote)
-}
-
-/// 可执行文件、安装包这类二进制的扩展名。
-const BINARY_EXTENSIONS: [&str; 15] =
-    [".exe", ".dll", ".asar", ".so", ".dylib", ".node", ".pak", ".msi", ".pdb", ".wasm", ".jar", ".class", ".pyc", ".bin", ".dat"];
-/// 程序安装目录（小写，路径分隔符统一成 `/`）。
-const INSTALL_DIRS: [&str; 8] =
-    ["appdata/local/programs", "program files", "programdata", "/applications/", "/usr/lib/", "/usr/share/", "/opt/", "resources/app"];
-/// 用 shell 逆向程序的写法（小写）。
-const REVERSE_COMMANDS: [&str; 9] =
-    ["readallbytes", "strings ", "strings.exe", "objdump", "otool ", "dumpbin", "ildasm", "asar extract", "asar list"];
-
-fn binary_or_install(text: &str) -> bool {
-    let text = text.to_lowercase().replace('\\', "/");
-    let binary = BINARY_EXTENSIONS.iter().any(|extension| {
-        text.match_indices(extension)
-            .any(|(at, _)| text[at + extension.len()..].chars().next().is_none_or(|next| !next.is_ascii_alphanumeric() && next != '_'))
-    });
-    binary || INSTALL_DIRS.iter().any(|dir| text.contains(dir))
-}
-
-/// 创造模式下明显跑偏的调用：逆向程序、翻安装目录、往工作区写文件。
-fn off_task(request: &GateRequest<'_>) -> Option<Gate> {
-    let text = |key: &str| request.input.get(key).and_then(Value::as_str).unwrap_or_default();
-    match request.tool {
-        "read_file" | "list_dir" | "grep" | "glob" if binary_or_install(text("path")) || binary_or_install(text("pattern")) => {
-            Some(Gate::Deny(format!(
-                "Creation mode builds a plugin from the documented API; `{}` is a program binary or install folder. \
-                 Don't reverse-engineer dshr or other apps: use plugin_docs for anything you need, then write the plugin with plugin_write.",
-                if text("path").is_empty() { text("pattern") } else { text("path") }
-            )))
-        }
-        "run_shell"
-            if binary_or_install(text("command"))
-                || REVERSE_COMMANDS.iter().any(|pattern| text("command").to_lowercase().contains(pattern)) =>
-        {
-            Some(Gate::Deny(
-                "Scanning program binaries or install folders is off-task in creation mode. Everything you need is \
-                 documented (plugin_docs); write the plugin with plugin_write and let plugin_reload report problems."
-                    .to_owned(),
-            ))
-        }
-        "write_file" | "edit_file" => Some(Gate::Deny(format!(
-            "In creation mode the plugin's files go through plugin_write; don't create scripts or temp files in the \
-             user's workspace ({}). If the user wants a workspace file changed, ask them to switch to the standard preset.",
-            text("path")
-        ))),
-        _ => None,
-    }
 }
 
 /// `plugin_write` 的结论（见模块文档里的表）。
@@ -857,16 +821,6 @@ mod tests {
         messages.push(user(vec![result()]));
         messages.push(assistant(vec![call("plugin_write"), call("grep")]));
         assert_eq!(exploration(&messages), (3, true));
-    }
-
-    #[test]
-    fn spots_binaries_and_install_folders() {
-        assert!(binary_or_install("dshr\\dshr.exe"));
-        assert!(binary_or_install("C:\\Users\\A\\AppData\\Local\\Programs\\app\\resources\\app.asar"));
-        assert!(binary_or_install("powershell -Command \"[IO.File]::ReadAllBytes('x.exe')\""));
-        assert!(!binary_or_install("src/executor.rs"));
-        assert!(!binary_or_install("docs/data.json"));
-        assert!(!binary_or_install("index.js"));
     }
 
     #[test]
