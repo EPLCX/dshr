@@ -2031,6 +2031,7 @@ dependencies = [
  "async-trait",
  "base64 0.22.1",
  "dshr-context",
+ "dshr-core",
  "dshr-llm",
  "dshr-sandbox",
  "futures",
