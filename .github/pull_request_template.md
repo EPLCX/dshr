@@ -1,4 +1,4 @@
-<!-- 标题：用中文说明这个 PR 带来的结果，不加句号。规范见 docs/contributing.md -->
+<!-- 标题：<type>(<scope>): <subject>，如 fix(shell): 修复引号被破坏；subject 用中文说明结果，不加句号。规范见 docs/contributing.md §3.2 -->
 
 ## 变更内容
 
