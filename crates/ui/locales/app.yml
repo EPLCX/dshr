@@ -1093,6 +1093,28 @@ permission:
     pt: "Edita qualquer arquivo e executa comandos sem perguntar"
 
 tool:
+  output_label:
+    zh-CN: "工具输出"
+    en: "Tool output"
+    zh-HK: "工具輸出"
+    zh-TW: "工具輸出"
+    de: "Werkzeugausgabe"
+    el: "Έξοδος εργαλείου"
+    ja: "ツールの出力"
+    es: "Salida de la herramienta"
+    fr: "Sortie de l’outil"
+    pt: "Saída da ferramenta"
+  live_label:
+    zh-CN: "实时输出"
+    en: "Live output"
+    zh-HK: "即時輸出"
+    zh-TW: "即時輸出"
+    de: "Live-Ausgabe"
+    el: "Ζωντανή έξοδος"
+    ja: "リアルタイム出力"
+    es: "Salida en directo"
+    fr: "Sortie en direct"
+    pt: "Saída em tempo real"
   approval_title:
     zh-CN: "%{tool} 需要你的确认"
     en: "%{tool} needs your approval"
@@ -1436,6 +1458,17 @@ work:
     es: "Razonamiento · %{count} llamadas a herramientas"
     fr: "Réflexion · %{count} appels d’outils"
     pt: "Raciocínio · %{count} chamadas de ferramentas"
+  thought_label:
+    zh-CN: "思考：%{text}"
+    en: "Thinking: %{text}"
+    zh-HK: "思考：%{text}"
+    zh-TW: "思考：%{text}"
+    de: "Denkprozess: %{text}"
+    el: "Συλλογισμός: %{text}"
+    ja: "思考：%{text}"
+    es: "Razonamiento: %{text}"
+    fr: "Réflexion : %{text}"
+    pt: "Raciocínio: %{text}"
 
 status:
   waiting:
@@ -5715,16 +5748,16 @@ a11y:
     fr: "Réflexion : %{text}"
     pt: "Raciocínio: %{text}"
   message_help:
-    zh-CN: 上下方向键切换消息，Ctrl+C 复制，Esc 回到输入框
-    en: Up and Down arrows move between messages, Ctrl+C copies, Escape returns to the message box
-    zh-HK: "上下方向鍵切換訊息，Ctrl+C 複製，Esc 返去輸入框"
-    zh-TW: 上下方向鍵切換訊息，Ctrl+C 複製，Esc 回到輸入框
-    de: Pfeil auf/ab wechselt zwischen Nachrichten, Strg+C kopiert, Escape zurück zum Eingabefeld
-    el: Τα βέλη πάνω/κάτω αλλάζουν μήνυμα, Ctrl+C αντιγραφή, Escape επιστροφή στο πλαίσιο
-    ja: 上下矢印キーでメッセージを移動、Ctrl+C でコピー、Esc で入力欄に戻る
-    es: Flechas arriba y abajo para cambiar de mensaje, Ctrl+C copia, Esc vuelve al cuadro de mensaje
-    fr: Flèches haut et bas pour changer de message, Ctrl+C pour copier, Échap pour revenir à la saisie
-    pt: Setas para cima e para baixo mudam de mensagem, Ctrl+C copia, Esc volta à caixa de mensagem
+    zh-CN: 上下方向键在对话中逐项移动，Home/End 到首尾，Ctrl+C 复制，Esc 回到输入框
+    en: Up and Down arrows move through the conversation item by item, Home and End jump to the first and last item, Ctrl+C copies, Escape returns to the message box
+    zh-HK: "上下方向鍵喺對話入面逐項移動，Home/End 去頭尾，Ctrl+C 複製，Esc 返去輸入框"
+    zh-TW: 上下方向鍵在對話中逐項移動，Home/End 到首尾，Ctrl+C 複製，Esc 回到輸入框
+    de: Pfeil auf/ab bewegt sich Element für Element durch die Unterhaltung, Pos1/Ende springen zum ersten und letzten Element, Strg+C kopiert, Escape zurück zum Eingabefeld
+    el: Τα βέλη πάνω/κάτω μετακινούνται στη συνομιλία στοιχείο προς στοιχείο, Home/End στο πρώτο και στο τελευταίο, Ctrl+C αντιγραφή, Escape επιστροφή στο πλαίσιο
+    ja: 上下矢印キーで会話を項目ごとに移動、Home/End で先頭と末尾へ、Ctrl+C でコピー、Esc で入力欄に戻る
+    es: Flechas arriba y abajo recorren la conversación elemento a elemento, Inicio y Fin van al primero y al último, Ctrl+C copia, Esc vuelve al cuadro de mensaje
+    fr: Flèches haut et bas pour parcourir la conversation élément par élément, Début et Fin pour aller au premier et au dernier, Ctrl+C pour copier, Échap pour revenir à la saisie
+    pt: Setas para cima e para baixo percorrem a conversa item a item, Home e End vão para o primeiro e o último, Ctrl+C copia, Esc volta à caixa de mensagem
   copied:
     zh-CN: 已复制
     en: Copied
