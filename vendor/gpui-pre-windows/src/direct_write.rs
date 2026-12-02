@@ -1,7 +1,12 @@
+// This file was modified by the dshr project from gpui-pre-windows 0.3.12 as published on crates.io.
+// The changes are described in vendor/gpui-pre-windows/PATCHED.md.
+// Licensed under the Apache License, Version 2.0 (see LICENSE-APACHE in this crate).
+
 use std::{
     borrow::Cow,
     ffi::{c_uint, c_void},
     mem::ManuallyDrop,
+    thread::JoinHandle,
 };
 
 use anyhow::{Context, Result};
@@ -58,8 +63,26 @@ impl Drop for DirectWriteComponents {
     }
 }
 
+/// The system font collection. Enumerating the system fonts takes ~80ms on a cold start, so it
+/// runs on a background thread while the rest of startup (DirectX devices, window creation)
+/// proceeds, and is joined the first time a font is selected or listed.
+enum SystemFonts {
+    Pending(JoinHandle<Result<IDWriteFontCollection1>>),
+    Ready(IDWriteFontCollection1),
+    /// Only while joining, or after loading failed.
+    Missing,
+}
+
+fn load_system_font_collection(factory: &IDWriteFactory5) -> Result<IDWriteFontCollection1> {
+    unsafe {
+        let mut result = None;
+        factory.GetSystemFontCollection(false, &mut result, true)?;
+        result.context("Failed to get system font collection")
+    }
+}
+
 struct DirectWriteState {
-    system_font_collection: IDWriteFontCollection1,
+    system_font_collection: SystemFonts,
     custom_font_collection: IDWriteFontCollection1,
     fonts: Vec<FontInfo>,
     font_to_font_id: HashMap<Font, FontId>,
@@ -93,12 +116,15 @@ impl DirectWriteTextSystem {
             system_subpixel_rendering,
         };
 
-        let system_font_collection = unsafe {
-            let mut result = None;
-            components
-                .factory
-                .GetSystemFontCollection(false, &mut result, true)?;
-            result.context("Failed to get system font collection")?
+        let system_font_collection = {
+            let factory = components.factory.clone();
+            match std::thread::Builder::new()
+                .name("dwrite-system-fonts".into())
+                .spawn(move || load_system_font_collection(&factory))
+            {
+                Ok(handle) => SystemFonts::Pending(handle),
+                Err(_) => SystemFonts::Ready(load_system_font_collection(&components.factory)?),
+            }
         };
         let custom_font_set = unsafe { components.builder.CreateFontSet()? };
         let custom_font_collection = unsafe {
@@ -127,7 +153,7 @@ impl PlatformTextSystem for DirectWriteTextSystem {
     }
 
     fn all_font_names(&self) -> Vec<String> {
-        self.state.read().all_font_names(&self.components)
+        self.state.write().all_font_names(&self.components)
     }
 
     fn font_id(&self, font: &Font) -> Result<FontId> {
@@ -199,20 +225,45 @@ impl PlatformTextSystem for DirectWriteTextSystem {
 }
 
 impl DirectWriteState {
+    /// Returns the system font collection, waiting for the background load if it hasn't finished.
+    /// If that load failed, it's retried here once.
+    fn system_fonts(
+        &mut self,
+        components: &DirectWriteComponents,
+    ) -> Option<IDWriteFontCollection1> {
+        if let SystemFonts::Ready(collection) = &self.system_font_collection {
+            return Some(collection.clone());
+        }
+        let loaded = match std::mem::replace(&mut self.system_font_collection, SystemFonts::Missing)
+        {
+            SystemFonts::Pending(handle) => match handle.join() {
+                Ok(result) => result,
+                Err(_) => Err(anyhow::anyhow!("system font loading thread panicked")),
+            },
+            _ => Err(anyhow::anyhow!("system font collection not loaded")),
+        };
+        let collection = loaded
+            .log_err()
+            .or_else(|| load_system_font_collection(&components.factory).log_err())?;
+        self.system_font_collection = SystemFonts::Ready(collection.clone());
+        Some(collection)
+    }
+
     fn select_and_cache_font(
         &mut self,
         components: &DirectWriteComponents,
         font: &Font,
     ) -> Option<FontId> {
         let select_font = |this: &mut DirectWriteState, font: &Font| -> Option<FontId> {
-            let info = [&this.custom_font_collection, &this.system_font_collection]
+            let system_font_collection = this.system_fonts(components)?;
+            let info = [&this.custom_font_collection, &system_font_collection]
                 .into_iter()
                 .find_map(|font_collection| unsafe {
                     DirectWriteState::make_font_from_font_collection(
                         font,
                         font_collection,
                         &components.factory,
-                        &this.system_font_collection,
+                        &system_font_collection,
                         &components.system_ui_font_name,
                     )
                 })?;
@@ -236,7 +287,7 @@ impl DirectWriteState {
             .log_err()
             .is_some();
             if font_collection_updated && let Some(collection) = collection {
-                self.system_font_collection = collection;
+                self.system_font_collection = SystemFonts::Ready(collection);
             }
             font_id = select_font(self, font);
         };
@@ -1011,9 +1062,11 @@ impl DirectWriteState {
         }
     }
 
-    fn all_font_names(&self, components: &DirectWriteComponents) -> Vec<String> {
-        let mut result =
-            get_font_names_from_collection(&self.system_font_collection, &components.locale);
+    fn all_font_names(&mut self, components: &DirectWriteComponents) -> Vec<String> {
+        let mut result = self
+            .system_fonts(components)
+            .map(|collection| get_font_names_from_collection(&collection, &components.locale))
+            .unwrap_or_default();
         result.extend(get_font_names_from_collection(
             &self.custom_font_collection,
             &components.locale,
