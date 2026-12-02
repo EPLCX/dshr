@@ -251,6 +251,11 @@ pub struct ConversationView {
     /// 消息列表和输入卡片各是一个子视图，见 [`TranscriptView`]、[`ComposerView`]。
     transcript_view: Entity<TranscriptView>,
     composer_view: Entity<ComposerView>,
+    /// 状态行的加载圈，画在消息列表外面（见 [`StatusSpinnerView`]）；`status_anchor` 是它这一帧该画在哪里。
+    status_spinner: Entity<StatusSpinnerView>,
+    status_anchor: SpinnerAnchor,
+    /// 这一帧状态行的加载圈画在列表里面（往回翻看时，见 `render_transcript_area`）。
+    status_spinner_in_list: bool,
     /// 界面插件登记的工具卡片、事件行、面板和菜单。
     ui: Rc<UiRegistry>,
     workspace: Option<PathBuf>,
@@ -376,6 +381,8 @@ impl ConversationView {
         });
         let conversation = cx.weak_entity();
         let transcript_view = cx.new(|_| TranscriptView { conversation: conversation.clone() });
+        let status_anchor = SpinnerAnchor::default();
+        let status_spinner = cx.new(|_| StatusSpinnerView { conversation: conversation.clone(), anchor: status_anchor.clone() });
         let composer_view = cx.new(|_| ComposerView { conversation });
         let subscription = cx.subscribe_in(&input, window, |this, _, event: &InputEvent, window, cx| match event {
             // 运行中按 Ctrl+Enter（macOS 上 Cmd+Enter）：插队，不等这一轮结束。
@@ -416,6 +423,9 @@ impl ConversationView {
             backend,
             transcript_view,
             composer_view,
+            status_spinner,
+            status_anchor,
+            status_spinner_in_list: false,
             workspace,
             session: None,
             session_id: None,
@@ -3010,6 +3020,11 @@ impl ConversationView {
     /// 消息列表那一块：列表、顶部淡出、“回到最新”按钮。由 [`TranscriptView`] 画。
     fn render_transcript_area(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let p = palette(cx);
+        // 状态行的加载圈画在哪里，这一帧重新记（见 `render_status_row`）：状态行不在视口里时不画。
+        // 往回翻看时列表底部有渐隐层（判断和 `MessageScroller` 一样），加载圈留在列表里，被它照常盖住。
+        // 这里要在列表排版之前读：排版期间列表的状态被借走，行里再读会冲突。
+        self.status_anchor.set(None);
+        self.status_spinner_in_list = self.list.read(cx).is_scrolled_up();
         let transcript = self.render_transcript(cx);
         // 往下看过之后，内容会从面板顶边滚出去：顶上淡出一小段，内容渐隐进标题栏下面，而不是被一刀切断。
         // 停在最上面时什么都不盖（那里本来就是留白）。它贴着面板的左上角，要跟着面板一起圆角，
@@ -3706,8 +3721,23 @@ impl ConversationView {
             .map(|status| with_focus_ring(status, focused, radius::LG, window, &p))
             .text_caption()
             .text_color(p.text_secondary)
-            .child(motion::spinner("working-spinner", size::ICON_SM, p.text_secondary))
+            .child(if self.status_spinner_in_list {
+                motion::spinner("working-spinner", size::ICON_SM, p.text_secondary).into_any_element()
+            } else {
+                self.status_spinner_slot()
+            })
             .child(div().min_w(px(0.)).truncate().child(label))
+            .into_any_element()
+    }
+
+    /// 状态行里加载圈的位置：和加载圈一样大的空位，记下这一帧它画在哪里、被裁到哪里，
+    /// 加载圈由 [`StatusSpinnerView`] 画到这里。
+    fn status_spinner_slot(&self) -> AnyElement {
+        let anchor = self.status_anchor.clone();
+        div()
+            .flex_shrink_0()
+            .size(px(size::ICON_SM))
+            .child(canvas(move |slot, window, _| anchor.set(Some((slot, window.content_mask().bounds))), |_, _, _, _| {}).size_full())
             .into_any_element()
     }
 
@@ -4502,6 +4532,107 @@ impl Render for TranscriptView {
     }
 }
 
+/// 状态行里加载圈的位置和裁切区域（窗口坐标），消息列表画状态行时记下（见 `status_spinner_slot`）。
+type SpinnerAnchor = Rc<Cell<Option<(Bounds<Pixels>, Bounds<Pixels>)>>>;
+
+/// 运行期间状态行（消息列表的最后一行）里的加载圈。
+///
+/// 循环动画每一帧通知它所在的视图，被通知的视图连同祖先都要重画。加载圈若画在消息列表里，
+/// 运行期间（包括等审批、等长命令跑完）视口里的每条消息每秒都要重新生成、布局 30 次。
+/// 所以状态行里只留一个同样大小的空位，加载圈由这个子视图画：它不在消息列表里面，转动时重画的是它自己
+/// 和它的祖先（对话视图连同不缓存的输入卡片，以前也是这样），缓存的消息列表沿用上一帧。
+/// （读屏软件连着时消息列表本来就不缓存，见 `ConversationView::render`。）
+///
+/// 位置在 prepaint 阶段才读（见 [`AtAnchor`]）：消息列表在它前面 prepaint，这一帧状态行画在哪里已经记下了，
+/// 列表滚动、内容增长时加载圈和状态行在同一帧里一起移动。按状态行所在的裁切区域裁切，滚出视口的部分不画。
+struct StatusSpinnerView {
+    conversation: WeakEntity<ConversationView>,
+    anchor: SpinnerAnchor,
+}
+
+impl Render for StatusSpinnerView {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let running = self.conversation.upgrade().is_some_and(|conversation| conversation.read(cx).is_running());
+        let spinner = running.then(|| {
+            let p = palette(cx);
+            motion::spinner("working-spinner", size::ICON_SM, p.text_secondary).into_any_element()
+        });
+        AtAnchor { anchor: self.anchor.clone(), child: spinner }
+    }
+}
+
+/// 把 `child` 画在 `anchor` 记下的位置、按记下的区域裁切；没有记下位置（状态行这一帧没画）时什么都不画。
+/// 自己不占地方（绝对定位、大小为零），也不接收鼠标事件。
+struct AtAnchor {
+    anchor: SpinnerAnchor,
+    child: Option<AnyElement>,
+}
+
+impl IntoElement for AtAnchor {
+    type Element = Self;
+
+    fn into_element(self) -> Self::Element {
+        self
+    }
+}
+
+impl Element for AtAnchor {
+    type RequestLayoutState = ();
+    /// 这一帧的裁切区域；`None` 表示不画。
+    type PrepaintState = Option<Bounds<Pixels>>;
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        let style = Style { position: Position::Absolute, ..Style::default() };
+        (window.request_layout(style, None, cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        _: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self::PrepaintState {
+        let (slot, clip) = self.anchor.get()?;
+        let child = self.child.as_mut()?;
+        window.with_content_mask(Some(ContentMask { bounds: clip }), |window| {
+            child.prepaint_as_root(slot.origin, slot.size.map(AvailableSpace::Definite), window, cx);
+        });
+        Some(clip)
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        _: &mut Self::RequestLayoutState,
+        clip: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        if let (Some(clip), Some(child)) = (*clip, self.child.as_mut()) {
+            window.with_content_mask(Some(ContentMask { bounds: clip }), |window| child.paint(window, cx));
+        }
+    }
+}
+
 /// 输入卡片，连同上面的工作区选择、面板、斜杠菜单和排队的消息。单独做成一个视图（不缓存，大小随内容）：
 /// 输入框的状态变化和卡片里的动画（如计划面板里的转圈）只通知它，不通知对话视图，所以不会连带消息列表重画。
 struct ComposerView {
@@ -4541,7 +4672,8 @@ impl Render for ConversationView {
         } else {
             self.transcript_view.clone().cached(StyleRefinement::default().flex_1().min_h(px(0.)).w_full()).into_any_element()
         };
-        root.child(transcript).child(composer_slot(composer))
+        // 加载圈排在消息列表后面、输入卡片前面：画在消息上面，输入卡片往上弹出的 `/`、`@` 菜单照样盖住它。
+        root.child(transcript).child(self.status_spinner.clone()).child(composer_slot(composer))
     }
 }
 
@@ -4951,6 +5083,111 @@ mod menu_tests {
         });
         draw_frame(cx, fixture.window);
         assert!(read(cx, &fixture, |view| view.rows_rendered) > before, "记录变了要重画消息列表");
+    }
+
+    /// 开始运行：列表末尾多出状态行，回到底部让它露出来。
+    fn start_running(cx: &mut TestAppContext, fixture: &Fixture) {
+        let view = fixture.view.clone();
+        step(cx, fixture.window, |_, cx| {
+            view.update(cx, |view, cx| {
+                view.cancel = Some(tokio_util::sync::CancellationToken::new());
+                view.sync_rows(cx);
+                view.scroll_to_latest(cx);
+                cx.notify();
+            })
+        });
+        settle(cx, fixture);
+    }
+
+    /// 等界面上的过渡（如发送按钮变成停止按钮）走完再画两帧：过渡按真实时间算，测试推进的是假时钟。
+    fn settle(cx: &mut TestAppContext, fixture: &Fixture) {
+        std::thread::sleep(crate::design::motion::SLOW + std::time::Duration::from_millis(100));
+        draw(cx, fixture.window);
+        draw_frame(cx, fixture.window);
+        draw_frame(cx, fixture.window);
+    }
+
+    /// 让循环动画走几帧（每帧 40ms，比加载圈的帧间隔长），每次只重画被通知过的视图。
+    fn spin(cx: &mut TestAppContext, fixture: &Fixture, frames: usize) {
+        for _ in 0..frames {
+            cx.executor().advance_clock(std::time::Duration::from_millis(40));
+            cx.run_until_parked();
+            draw_frame(cx, fixture.window);
+        }
+    }
+
+    /// 数加载圈视图被通知了几次：转动的加载圈每一帧通知它一次。（不能数它画了几次：这里对话视图是窗口的根视图，
+    /// 每次 `draw` 都会重画，连带它下面不缓存的子视图。）
+    fn count_spinner_ticks(cx: &mut TestAppContext, fixture: &Fixture) -> (std::rc::Rc<std::cell::Cell<usize>>, gpui_kit::Subscription) {
+        let ticks = std::rc::Rc::new(std::cell::Cell::new(0));
+        let spinner = read(cx, fixture, |view| view.status_spinner.clone());
+        let counter = ticks.clone();
+        let subscription = cx.update(|cx| cx.observe(&spinner, move |_, _| counter.set(counter.get() + 1)));
+        (ticks, subscription)
+    }
+
+    #[gpui::test]
+    fn status_spinner_does_not_rebuild_the_transcript(cx: &mut TestAppContext) {
+        let fixture = open(cx, 1);
+        long_transcript(cx, &fixture, 3);
+        start_running(cx, &fixture);
+        let before = read(cx, &fixture, |view| view.rows_rendered);
+        assert!(before > 0);
+        let (ticks, _subscription) = count_spinner_ticks(cx, &fixture);
+        spin(cx, &fixture, 10);
+        assert_eq!(read(cx, &fixture, |view| view.rows_rendered), before, "加载圈转动不该让消息列表重画");
+        assert!(ticks.get() >= 5, "加载圈照样在转：{} 帧", ticks.get());
+
+        // 加载圈画在状态行留的空位上，空位在视口里。
+        let (slot, clip) = read(cx, &fixture, |view| view.status_anchor.get()).expect("状态行在视口里，记下了加载圈的位置");
+        assert_eq!(slot.size, size(px(crate::design::size::ICON_SM), px(crate::design::size::ICON_SM)));
+        assert!(clip.contains(&slot.origin) && clip.contains(&slot.bottom_right()), "空位整个在可见区域里: {slot:?} / {clip:?}");
+        let viewport = read(cx, &fixture, |view| view.viewport_bounds.get()).unwrap();
+        assert!(viewport.contains(&slot.center()));
+
+        // 结束运行：状态行和加载圈都没了，不再转。
+        let view = fixture.view.clone();
+        step(cx, fixture.window, |_, cx| {
+            view.update(cx, |view, cx| {
+                view.cancel = None;
+                view.sync_rows(cx);
+                cx.notify();
+            })
+        });
+        settle(cx, &fixture);
+        assert!(read(cx, &fixture, |view| view.status_anchor.get()).is_none());
+        let (ticks, _subscription) = count_spinner_ticks(cx, &fixture);
+        spin(cx, &fixture, 5);
+        // 最多还有停下之前已经排好的那一帧。
+        assert!(ticks.get() <= 1, "不在运行时不转：{} 帧", ticks.get());
+    }
+
+    #[gpui::test]
+    fn status_spinner_out_of_view_stays_still(cx: &mut TestAppContext) {
+        let fixture = open(cx, 1);
+        long_transcript(cx, &fixture, 8);
+        start_running(cx, &fixture);
+        // 翻回最上面：状态行不在视口里，加载圈不画，也不转。
+        let view = fixture.view.clone();
+        step(cx, fixture.window, |_, cx| {
+            view.update(cx, |view, cx| view.list.update(cx, |list, cx| list.scroll_to_item(0, cx)));
+        });
+        settle(cx, &fixture);
+        assert!(read(cx, &fixture, |view| view.status_anchor.get()).is_none());
+        let rows = read(cx, &fixture, |view| view.rows_rendered);
+        let (ticks, subscription) = count_spinner_ticks(cx, &fixture);
+        spin(cx, &fixture, 5);
+        assert_eq!(read(cx, &fixture, |view| view.rows_rendered), rows);
+        assert!(ticks.get() <= 1, "状态行不在视口里时不转：{} 帧", ticks.get());
+        drop(subscription);
+
+        // 回到底部：加载圈回到状态行上接着转。
+        step(cx, fixture.window, |_, cx| view.update(cx, |view, cx| view.scroll_to_latest(cx)));
+        settle(cx, &fixture);
+        assert!(read(cx, &fixture, |view| view.status_anchor.get()).is_some());
+        let (ticks, _subscription) = count_spinner_ticks(cx, &fixture);
+        spin(cx, &fixture, 5);
+        assert!(ticks.get() >= 3, "回到底部后接着转：{} 帧", ticks.get());
     }
 
     fn focused_row(cx: &mut TestAppContext, fixture: &Fixture) -> Option<usize> {
