@@ -58,7 +58,7 @@ pub fn install(cx: &mut App, handle: impl Fn(TrayCommand, &mut App) + 'static) -
     let (tx, mut commands) = mpsc::unbounded();
     let ids = [show.id().clone(), new_session.id().clone(), quit.id().clone()];
     let menu_tx = tx.clone();
-    MenuEvent::set_event_handler(Some(move |event: MenuEvent| {
+    MenuEvent::set_event_handler(Some(std::sync::Arc::new(move |event: MenuEvent| {
         let command = match ids.iter().position(|id| *id == event.id) {
             Some(0) => TrayCommand::Show,
             Some(1) => TrayCommand::NewSession,
@@ -66,7 +66,7 @@ pub fn install(cx: &mut App, handle: impl Fn(TrayCommand, &mut App) + 'static) -
             _ => return,
         };
         menu_tx.unbounded_send(command).ok();
-    }));
+    })));
     TrayIconEvent::set_event_handler(Some(move |event: TrayIconEvent| {
         if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = event {
             tx.unbounded_send(TrayCommand::Show).ok();

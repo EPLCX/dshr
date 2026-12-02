@@ -33,14 +33,14 @@ dshr-skills.workspace = true
 dshr-tools.workspace = true
 anyhow.workspace = true
 async-trait.workspace = true
-base64 = { version = "0.22", optional = true }
+base64 = { version = "0.23", optional = true }
 futures = { workspace = true, optional = true }
-getrandom = "0.3"
+getrandom = "0.4"
 # 插件目录的文件变化通知（热重载）。
-notify = "8"
+notify = "9"
 globset = { workspace = true, optional = true }
 ignore = { workspace = true, optional = true }
-sha2 = "0.10"
+sha2 = "0.11"
 # 插件包签名（`dshr plugin pack --sign`）。
 ed25519-dalek = "3"
 # 清单里 `[engines] dshr = ">=0.2"`、插件索引挑版本。
@@ -51,7 +51,7 @@ zip = { version = "9", default-features = false, features = ["deflate"] }
 # 插件的 SQLite 数据库（`host.db`）：SQLite 源码随 crate 编译进程序，不依赖系统的 libsqlite3。
 rusqlite = { version = "0.43", default-features = false, features = ["bundled", "hooks"] }
 reqwest = { workspace = true, optional = true }
-tokio-tungstenite = { version = "0.28", optional = true, default-features = false, features = ["connect", "rustls-tls-native-roots"] }
+tokio-tungstenite = { version = "0.30", optional = true, default-features = false, features = ["connect", "rustls-tls-native-roots"] }
 rquickjs = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
