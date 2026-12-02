@@ -25,5 +25,5 @@ tracing.workspace = true
 dshr-sandbox.workspace = true
 
 [dev-dependencies]
-base64 = "0.22"
+base64 = "0.23"
 tempfile.workspace = true

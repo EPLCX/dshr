@@ -57,7 +57,7 @@ similar = "3.2.1"
 keyring = "4.2.0"
 rust-i18n = "4.2.4"
 schemars = "1.2.3"
-rquickjs = { version = "0.14.0", default-features = false, features = ["std", "loader"] }
+rquickjs = { version = "0.15.0", default-features = false, features = ["std", "loader"] }
 reqwest = { version = "0.13.5", features = ["json", "stream"] }
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1.0.154"
@@ -65,7 +65,7 @@ tempfile = "3.27.0"
 thiserror = "2.0.21"
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "sync", "time", "process", "fs", "io-util", "io-std", "signal"] }
 tokio-util = "0.7"
-toml = "0.9"
+toml = "1"
 tracing = "0.1"
 # 只用 rustls 的 aws-lc-rs 后端（和 reqwest 一致）：`ureq` 的 `rustls` feature 会再打开 `ring`，两个后端同时在时
 # rustls 选不出进程级的 CryptoProvider，tokio-tungstenite 连 `wss://` 会 panic。见 `dshr_config::tls`。
