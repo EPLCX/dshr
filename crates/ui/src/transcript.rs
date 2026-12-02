@@ -109,7 +109,7 @@ pub struct WorkGroup {
 #[derive(Debug)]
 pub enum WorkItem {
     Thinking(Thought),
-    Tool(ToolRow),
+    Tool(Box<ToolRow>),
 }
 
 /// 一段思考：流式输出时逐段追加，最终消息到达（或一轮结束）时定稿。
@@ -136,7 +136,7 @@ impl WorkGroup {
     /// 组里的工具调用。
     pub fn tools(&self) -> impl DoubleEndedIterator<Item = &ToolRow> {
         self.items.iter().filter_map(|item| match item {
-            WorkItem::Tool(tool) => Some(tool),
+            WorkItem::Tool(tool) => Some(&**tool),
             WorkItem::Thinking(_) => None,
         })
     }
@@ -174,10 +174,48 @@ pub enum Activity {
     Waiting,
     Thinking,
     Writing,
-    /// 正在执行的工具（名称）。
-    Tool(Arc<str>),
+    /// 正在执行的工具。
+    Tool(ToolAction),
+    /// 刚执行完的工具（`failed`：返回了错误）。显示到下一件事（思考、输出、下一个工具）开始为止，
+    /// 模型开始下一步（`StepStart`）不把它换成“等待”。
+    Done {
+        action: ToolAction,
+        failed: bool,
+    },
     /// 请求失败，第几次重试。
     Retrying(u32),
+}
+
+/// 状态行里说的一次工具调用：工具名，和要说出来的对象（文件路径、命令、搜索模式）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolAction {
+    pub name: Arc<str>,
+    /// 没有时只说做了什么（“运行了命令”）：参数里没有、或命令太长 / 多行（见 [`action_target`]）。
+    pub target: Option<Arc<str>>,
+}
+
+impl ToolAction {
+    fn of(tool: &ToolRow) -> Self {
+        ToolAction { name: tool.name.clone(), target: tool.target.clone() }
+    }
+}
+
+/// 状态行里完整显示的命令最多这么多个字符；更长的（和多行的）只说“运行了命令”。
+pub const STATUS_COMMAND_CHARS: usize = 40;
+
+/// 状态行里要说出来的调用对象：读写、编辑、列目录的路径，运行的命令，搜索的模式。别的工具（插件、MCP、子代理）没有。
+fn action_target(name: &str, input: &serde_json::Value) -> Option<Arc<str>> {
+    let field = match name {
+        "read_file" | "read_image" | "write_file" | "edit_file" | "list_dir" => "path",
+        "run_shell" => "command",
+        "glob" | "grep" => "pattern",
+        _ => return None,
+    };
+    let value = input.get(field)?.as_str()?.trim();
+    if value.is_empty() || (name == "run_shell" && (value.contains('\n') || value.chars().count() > STATUS_COMMAND_CHARS)) {
+        return None;
+    }
+    Some(value.into())
 }
 
 #[derive(Debug)]
@@ -185,6 +223,8 @@ pub struct ToolRow {
     pub call_id: String,
     pub name: Arc<str>,
     pub input: Arc<str>,
+    /// 状态行里说的对象（见 [`action_target`]）。
+    pub target: Option<Arc<str>>,
     pub status: ToolStatus,
     pub expanded: bool,
     /// 等待用户审批时的回复通道。
@@ -546,7 +586,12 @@ impl Transcript {
                 self.turn_tokens = 0;
                 self.activity = Activity::Waiting;
             }
-            EventBody::StepStart { .. } => self.activity = Activity::Waiting,
+            // 模型开始下一步：刚执行完的工具（“已读取 …”）留着，直到模型开始思考、输出或调用下一个工具。
+            EventBody::StepStart { .. } => {
+                if !matches!(self.activity, Activity::Done { .. }) {
+                    self.activity = Activity::Waiting;
+                }
+            }
             EventBody::UserMessage { text } => self.push(Row::User { text: text.clone(), attachments: Vec::new() }),
             EventBody::UserAttachment { path, .. } => {
                 if let Some(Row::User { attachments, .. }) = self.rows.last_mut() {
@@ -593,11 +638,13 @@ impl Transcript {
                         return;
                     }
                 }
-                self.activity = Activity::Tool(name.as_str().into());
+                let target = action_target(name, input);
+                self.activity = Activity::Tool(ToolAction { name: name.as_str().into(), target: target.clone() });
                 let tool = ToolRow {
                     call_id: call_id.clone(),
                     name: name.as_str().into(),
                     input: preview(&json_prefix(input, INPUT_PREVIEW_CHARS * 4)).into(),
+                    target,
                     status: ToolStatus::Running,
                     expanded: false,
                     approval: None,
@@ -609,13 +656,14 @@ impl Transcript {
                     images: Vec::new(),
                 };
                 let (index, group) = self.work_group();
-                group.items.push(WorkItem::Tool(tool));
+                group.items.push(WorkItem::Tool(Box::new(tool)));
                 let item = group.items.len() - 1;
                 self.tools.insert(call_id.clone(), (index, item));
             }
             EventBody::ToolResult { call_id, output, is_error } => {
                 let ui = self.ui.clone();
                 let plugin_card = self.views.cards.remove(call_id);
+                let mut finished = None;
                 if let Some(row) = self.tool_mut(call_id) {
                     let cancelled = is_cancelled(output, *is_error);
                     row.status =
@@ -632,16 +680,18 @@ impl Transcript {
                     row.approval_capabilities = None;
                     // 结果到了，实时输出不再显示，不必继续占着内存。
                     row.live = String::new();
+                    if !cancelled {
+                        finished = Some(Activity::Done { action: ToolAction::of(row), failed: *is_error });
+                    }
                 }
-                // 同一组里还有在跑的工具（并行的只读调用）就显示它，否则回到等模型。
-                self.activity = match self.rows.last() {
-                    Some(Row::Work(group)) => group
-                        .tools()
-                        .rev()
-                        .find(|tool| tool.status == ToolStatus::Running)
-                        .map_or(Activity::Waiting, |tool| Activity::Tool(tool.name.clone())),
-                    _ => Activity::Waiting,
+                // 同一组里还有在跑的工具（并行的只读调用）就显示它，否则显示刚执行完的这一个（取消了的回到等模型）。
+                let running = match self.rows.last() {
+                    Some(Row::Work(group)) => {
+                        group.tools().rev().find(|tool| tool.status == ToolStatus::Running).map(|tool| Activity::Tool(ToolAction::of(tool)))
+                    }
+                    _ => None,
                 };
+                self.activity = running.or(finished).unwrap_or(Activity::Waiting);
             }
             EventBody::Ext { kind, data } if kind == dshr_core::MEDIA_IMAGES => {
                 let call_id = data.get("call_id").and_then(serde_json::Value::as_str).unwrap_or_default().to_owned();
@@ -773,7 +823,7 @@ impl Transcript {
         self.mark(index);
         match &mut self.rows[index] {
             Row::Work(group) => match &mut group.items[item] {
-                WorkItem::Tool(tool) => Some(tool),
+                WorkItem::Tool(tool) => Some(&mut **tool),
                 WorkItem::Thinking(_) => None,
             },
             _ => None,
@@ -1111,12 +1161,18 @@ mod tests {
         t.apply(&durable(EventBody::ToolCall { call_id: "c1".into(), name: "list_dir".into(), input: json!({"path": "."}).into() }));
         assert_eq!(t.rows.len(), 1);
         assert_eq!(&*tool(&t.rows[0], 0).input, r#"{"path":"."}"#);
-        assert_eq!(t.activity(), &Activity::Tool("list_dir".into()));
+        let list = ToolAction { name: "list_dir".into(), target: Some(".".into()) };
+        assert_eq!(t.activity(), &Activity::Tool(list.clone()));
 
         t.apply(&durable(EventBody::ToolResult { call_id: "c1".into(), output: "a.txt".into(), is_error: false }));
         let done = tool(&t.rows[0], 0);
         assert!(done.status == ToolStatus::Done { output: "a.txt".into(), is_error: false } && done.data.is_none());
-        assert_eq!(t.activity(), &Activity::Waiting);
+        // 执行完：状态行说“已列出 .”，模型开始下一步时仍然留着，开始思考才换掉。
+        assert_eq!(t.activity(), &Activity::Done { action: list.clone(), failed: false });
+        t.apply(&durable(EventBody::StepStart { turn: 1, step: 2 }));
+        assert_eq!(t.activity(), &Activity::Done { action: list, failed: false });
+        t.apply(&LiveEvent::Chunk(Chunk::Thinking("嗯".into())));
+        assert_eq!(t.activity(), &Activity::Thinking);
     }
 
     #[tokio::test]
@@ -1637,7 +1693,7 @@ mod tests {
         // 结果按调用号找回各自所在的组。
         t.apply(&durable(EventBody::ToolResult { call_id: "b".into(), output: "ok".into(), is_error: true }));
         assert!(matches!(&t.rows[1], Row::Work(group) if group.has_error()));
-        assert_eq!(t.activity(), &Activity::Tool("read_file".into()));
+        assert!(matches!(t.activity(), Activity::Tool(action) if &*action.name == "read_file"));
 
         // 一轮结束：还在跑的调用取消，分组不再处于进行中。
         t.apply(&durable(EventBody::TurnEnd { turn: 1, reason: TurnEndReason::Interrupted, error: None }));

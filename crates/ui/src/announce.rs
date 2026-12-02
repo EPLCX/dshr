@@ -39,6 +39,12 @@ pub fn announce_after(text: impl Into<SharedString>, delay: std::time::Duration,
     .detach();
 }
 
+/// 最近一次播报的文字（测试用）。
+#[cfg(test)]
+pub fn current(cx: &App) -> String {
+    cx.try_global::<Announcement>().map_or_else(String::new, |current| current.text.to_string())
+}
+
 /// 实时区域节点。放在窗口根元素里（每个窗口一个）；看不见，不占布局。
 pub fn live_region(cx: &App) -> impl IntoElement {
     let (seq, text) = cx.try_global::<Announcement>().map_or((0, SharedString::default()), |current| (current.seq, current.text.clone()));

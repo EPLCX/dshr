@@ -36,7 +36,7 @@ use crate::design::{
 };
 use crate::plugin::{ComposerControl, PanelContext, UiRegistry};
 use crate::transcript::{
-    Activity, PluginViewResolver, Row, Thought, ToolRow, ToolStatus, Transcript, TurnFooter, WorkGroup, WorkItem, tail_lines,
+    Activity, PluginViewResolver, Row, Thought, ToolAction, ToolRow, ToolStatus, Transcript, TurnFooter, WorkGroup, WorkItem, tail_lines,
 };
 
 /// 图片附件气泡的图标（完整 Lucide 目录在 `gpui_kit::assets`，组件兼容枚举里没有图片图标）。
@@ -45,12 +45,6 @@ const IMAGE_ICON: gpui_kit::assets::IconName = gpui_kit::assets::IconName::Image
 actions!(
     dshr_transcript,
     [
-        /// 焦点移到上一条消息。
-        MessagePrev,
-        /// 焦点移到下一条消息。
-        MessageNext,
-        MessageFirst,
-        MessageLast,
         /// 复制焦点所在消息的纯文本。
         MessageCopy,
         /// 回到输入框。
@@ -59,6 +53,19 @@ actions!(
         TranscriptTabNext,
         /// 消息列表里按 Shift+Tab。
         TranscriptTabPrev,
+        /// ↑：焦点移到对话里的上一项（消息、思考、工具卡片里的控件、状态行……），见 `on_item_step`。
+        TranscriptItemPrev,
+        /// ↓：焦点移到对话里的下一项。
+        TranscriptItemNext,
+        /// Home：对话里的第一项。
+        TranscriptItemFirst,
+        /// End：对话里的最后一项。
+        TranscriptItemLast,
+        /// 工具输出区里滚动（↑ ↓ 滚到头时交给 `TranscriptItemPrev` / `TranscriptItemNext`）。
+        ToolOutputLineUp,
+        ToolOutputLineDown,
+        ToolOutputPageUp,
+        ToolOutputPageDown,
     ]
 );
 
@@ -82,6 +89,12 @@ actions!(
 const APPROVAL_CONTEXT: &str = "ApprovalPrompt";
 
 const MESSAGE_CONTEXT: &str = "TranscriptMessage";
+/// 工具卡片里可滚动的输出区（有焦点时 ↑ ↓ PageUp PageDown 滚动它）。
+const TOOL_OUTPUT_CONTEXT: &str = "ToolOutput";
+/// 方向键在输出区里一次滚动的距离。
+const TOOL_OUTPUT_LINE: f32 = 40.;
+/// 状态行的文字稳定这么久之后才播报：思考、输出在一批批事件之间来回切换时只读最后停下来的那个。
+const STATUS_ANNOUNCE_DELAY: Duration = Duration::from_millis(600);
 /// 消息列表（焦点在列表里的任何控件上时）。
 const TRANSCRIPT_CONTEXT: &str = "Transcript";
 /// 发送后等多久再播报“正在回复”。
@@ -120,15 +133,21 @@ const TAB_SEARCH_LIMIT: usize = 64;
 /// 消息上的按键。比组件库根上的 Ctrl+C（复制选中文字）深一层，焦点在消息上时复制整条消息。
 pub fn init(cx: &mut App) {
     cx.bind_keys([
-        KeyBinding::new("up", MessagePrev, Some(MESSAGE_CONTEXT)),
-        KeyBinding::new("down", MessageNext, Some(MESSAGE_CONTEXT)),
-        KeyBinding::new("home", MessageFirst, Some(MESSAGE_CONTEXT)),
-        KeyBinding::new("end", MessageLast, Some(MESSAGE_CONTEXT)),
         KeyBinding::new(if cfg!(target_os = "macos") { "cmd-c" } else { "ctrl-c" }, MessageCopy, Some(MESSAGE_CONTEXT)),
         KeyBinding::new("escape", MessageLeave, Some(MESSAGE_CONTEXT)),
         // 比组件库根上的 Tab 深一层：焦点在消息列表里时先到这里。
         KeyBinding::new("tab", TranscriptTabNext, Some(TRANSCRIPT_CONTEXT)),
         KeyBinding::new("shift-tab", TranscriptTabPrev, Some(TRANSCRIPT_CONTEXT)),
+        // 方向键按顺序走过对话里的每一项（消息、思考、工具卡片里的控件、状态行），Home / End 到首尾。
+        KeyBinding::new("up", TranscriptItemPrev, Some(TRANSCRIPT_CONTEXT)),
+        KeyBinding::new("down", TranscriptItemNext, Some(TRANSCRIPT_CONTEXT)),
+        KeyBinding::new("home", TranscriptItemFirst, Some(TRANSCRIPT_CONTEXT)),
+        KeyBinding::new("end", TranscriptItemLast, Some(TRANSCRIPT_CONTEXT)),
+        // 工具输出区：先在里面滚动，滚到头了再走到上一项、下一项。
+        KeyBinding::new("up", ToolOutputLineUp, Some(TOOL_OUTPUT_CONTEXT)),
+        KeyBinding::new("down", ToolOutputLineDown, Some(TOOL_OUTPUT_CONTEXT)),
+        KeyBinding::new("pageup", ToolOutputPageUp, Some(TOOL_OUTPUT_CONTEXT)),
+        KeyBinding::new("pagedown", ToolOutputPageDown, Some(TOOL_OUTPUT_CONTEXT)),
         // 审批面板：方向键选、数字键直接选、Esc 拒绝；Enter / 空格按下有焦点的那个选项（按钮自带）。
         KeyBinding::new("up", ApprovalPrev, Some(APPROVAL_CONTEXT)),
         KeyBinding::new("down", ApprovalNext, Some(APPROVAL_CONTEXT)),
@@ -309,6 +328,21 @@ pub struct ConversationView {
     viewport_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     /// Tab 正要走进的那一行（已经滚过去、焦点先放在行上），等它画出来再走到它里面的控件。
     pending_tab: Option<PendingTab>,
+    /// 除消息以外每一项的焦点句柄（见 [`ItemKey`]）。在只拿得到 `&self` 的绘制函数里按需创建，所以放在 `RefCell` 里。
+    item_focus: RefCell<HashMap<ItemKey, FocusHandle>>,
+    /// 每一行里能获得焦点的项，按画出来的顺序（每画一次这一行就重新登记一次）：方向键按它走。
+    nav_items: RefCell<std::collections::BTreeMap<usize, Vec<FocusHandle>>>,
+    /// 每一行最近一次画出来是第几帧（`paint_seq`），用来判断它现在在不在画面里。
+    row_painted: Rc<RefCell<HashMap<usize, u64>>>,
+    /// 消息列表画了多少帧（列表外层的绘制回调里加一，在所有行之后）。
+    paint_seq: Rc<Cell<u64>>,
+    /// 工具输出区的滚动位置（按调用 id）：有焦点时用方向键滚动。
+    tool_scroll: RefCell<HashMap<String, ScrollHandle>>,
+    /// 上次（安排）播报的状态行文字，和作废旧播报用的代号（见 [`Self::announce_status`]）。
+    last_status: Option<String>,
+    status_generation: u64,
+    /// 状态行刚被去掉（一轮结束）：焦点要是还在它上面，下次绘制时交给对话内容（见 `render_transcript_area`）。
+    status_left: bool,
     /// 键盘焦点刚走到这一行：等它这一帧画完，按画出来的位置判断要不要滚动（见 [`Self::reveal_row`]）。
     pending_reveal: Option<usize>,
     /// “跳到最新消息”按钮。自己画（不用消息列表自带的）：自带的按下之后马上消失，焦点跟着丢了。
@@ -430,6 +464,14 @@ impl ConversationView {
             jump_focus: cx.focus_handle(),
             pending_tab: None,
             pending_reveal: None,
+            item_focus: RefCell::default(),
+            nav_items: RefCell::default(),
+            row_painted: Rc::default(),
+            paint_seq: Rc::default(),
+            tool_scroll: RefCell::default(),
+            last_status: None,
+            status_generation: 0,
+            status_left: false,
             reply_states: HashMap::new(),
             #[cfg(test)]
             rows_rendered: 0,
@@ -453,10 +495,25 @@ impl ConversationView {
             }
         }
         self.last_message_row = self.transcript.rows.iter().rposition(is_message);
-        // 行没了（换会话、重新载入）就丢掉它们的焦点句柄和位置。
-        self.row_focus.retain(|index, _| *index < rows);
+        // 行没了（换会话、重新载入）就丢掉它们的焦点句柄和位置。状态行（下标 `rows`）在运行期间保留。
+        self.row_focus.retain(|index, _| *index < items);
         self.message_focus.retain(|index, _| *index < rows);
-        self.row_bounds.borrow_mut().retain(|index, _| *index < rows);
+        self.row_bounds.borrow_mut().retain(|index, _| *index < items);
+        self.row_painted.borrow_mut().retain(|index, _| *index < items);
+        self.nav_items.borrow_mut().retain(|index, _| *index < items);
+        self.item_focus.borrow_mut().retain(|key, _| match key {
+            ItemKey::WorkHeader(index) | ItemKey::Thought(index, _) | ItemKey::Footer(index, _) => *index < rows,
+            // 工具按调用 id 认（行号会随分组合并而变）；记录清空（换会话）时一起丢掉。
+            ItemKey::ToolHeader(_) | ItemKey::ToolImage(..) | ItemKey::ToolLive(_) | ItemKey::ToolOutput(_) => rows > 0,
+            ItemKey::Status => true,
+        });
+        if rows == 0 {
+            self.tool_scroll.borrow_mut().clear();
+        }
+        if had_status_row && !status_row {
+            self.status_left = true;
+        }
+        self.announce_status(cx);
         let transcript = &self.transcript;
         self.reply_states.retain(|index, _| transcript.rows.get(*index).is_some_and(|row| reply_text(row).is_some()));
         self.list.update(cx, |list, cx| {
@@ -487,6 +544,37 @@ impl ConversationView {
         for (index, text) in long {
             self.reply_state(index, &text, cx);
         }
+    }
+
+    /// 状态行的文字变了：稍等一下（[`STATUS_ANNOUNCE_DELAY`]）还是这句的话播报给读屏软件。
+    ///
+    /// 状态行不在焦点上时读屏软件不会读它的变化，所以用全局的实时区域（[`announce`]）播报，状态行本身不设实时属性，
+    /// 免得同一句读两遍。等待审批不播报（出现审批时已经播报了“需要审批”）；一轮结束时作废还没到时间的播报，
+    /// 不盖过“回复完成”。
+    fn announce_status(&mut self, cx: &mut Context<Self>) {
+        let label = self.status_row.then(|| self.status_label());
+        if label == self.last_status {
+            return;
+        }
+        // 刚发出、还在等模型：发送时已经播报了“正在回复”，不再读“等待模型响应”。
+        let first = self.last_status.is_none();
+        self.last_status = label.clone();
+        self.status_generation += 1;
+        let Some(label) = label else { return };
+        if (first && label == t!("status.waiting")) || label == t!("status.approval") {
+            return;
+        }
+        let generation = self.status_generation;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(STATUS_ANNOUNCE_DELAY).await;
+            this.update(cx, |this, cx| {
+                if this.status_generation == generation {
+                    announce(label, cx);
+                }
+            })
+            .ok();
+        })
+        .detach();
     }
 
     /// 第 `index` 行回复正文的 Markdown 状态，没有就建一个；文本变了就交给它（追加时只解析新增的部分）。
@@ -2864,6 +2952,11 @@ impl ConversationView {
     fn render_footer(&self, index: usize, footer: &TurnFooter, cx: &mut Context<Self>) -> AnyElement {
         let p = palette(cx);
         let turn = footer.turn;
+        let fork_disabled = self.is_running() || self.session_id.is_none();
+        // 按钮的焦点句柄登记到这一行里（方向键按顺序走过它们）；不可用的“分叉”不登记。
+        let copy_focus = self.nav_handle(index, ItemKey::Footer(index, "copy"), cx);
+        let share_focus = self.nav_handle(index, ItemKey::Footer(index, "share"), cx);
+        let fork_focus = (!fork_disabled).then(|| self.nav_handle(index, ItemKey::Footer(index, "fork"), cx));
         let icon_button = |id: &'static str, icon: gpui_kit::assets::IconName, label: String| {
             Button::new((id, index)).subtle(cx).control_xs().icon(icon).tooltip(label.clone()).accessibility_label(label)
         };
@@ -2890,21 +2983,24 @@ impl ConversationView {
             .child(crate::design::framed(
                 ("copy-turn", index),
                 icon_button("copy-turn", IconName::Copy.into(), t!("conversation.copy_reply").to_string())
+                    .track_focus(&copy_focus)
                     .on_click(cx.listener(move |this, _, _, cx| this.copy_turn(index, cx))),
             ))
             .child(crate::design::framed(
                 ("share-turn", index),
                 icon_button("share-turn", gpui_kit::assets::IconName::Share2, t!("conversation.share").to_string())
+                    .track_focus(&share_focus)
                     .on_click(cx.listener(move |this, _, _, cx| this.share_turn(index, cx))),
             ))
             .child(
                 crate::design::framed(
                     ("fork", index),
                     icon_button("fork", gpui_kit::assets::IconName::GitBranch, t!("conversation.fork").to_string())
-                        .disabled(self.is_running() || self.session_id.is_none())
+                        .disabled(fork_disabled)
+                        .when_some(fork_focus, |button, focus| button.track_focus(&focus))
                         .on_click(cx.listener(move |this, _, _, cx| this.fork_at(turn, cx))),
                 )
-                .inert(self.is_running() || self.session_id.is_none()),
+                .inert(fork_disabled),
             )
             .children(usage)
             .children(time)
@@ -2925,6 +3021,16 @@ impl ConversationView {
         let fade = motion::tween("transcript-top-fade", if scrolled && !keyboard_inside { 1. } else { 0. }, window, cx);
         let jump = self.render_jump_button(window, cx);
         let viewport = self.viewport_bounds.clone();
+        let paint_seq = self.paint_seq.clone();
+        // 一轮结束、状态行被去掉时焦点还在它上面：交给对话内容（上次停留的消息），不让焦点悬空。
+        if std::mem::take(&mut self.status_left)
+            && self.item_focus.borrow().get(&ItemKey::Status).is_some_and(|status| status.is_focused(window))
+        {
+            let view = cx.entity().downgrade();
+            window.defer(cx, move |window, cx| {
+                view.update(cx, |this, cx| this.focus_content(window, cx)).ok();
+            });
+        }
         v_flex()
             .relative()
             .flex_1()
@@ -2933,8 +3039,19 @@ impl ConversationView {
             .key_context(TRANSCRIPT_CONTEXT)
             .on_action(cx.listener(|this, _: &TranscriptTabNext, window, cx| this.on_transcript_tab(true, window, cx)))
             .on_action(cx.listener(|this, _: &TranscriptTabPrev, window, cx| this.on_transcript_tab(false, window, cx)))
+            .on_action(cx.listener(|this, _: &TranscriptItemPrev, window, cx| this.on_item_step(false, window, cx)))
+            .on_action(cx.listener(|this, _: &TranscriptItemNext, window, cx| this.on_item_step(true, window, cx)))
+            .on_action(cx.listener(|this, _: &TranscriptItemFirst, window, cx| this.on_item_edge(false, window, cx)))
+            .on_action(cx.listener(|this, _: &TranscriptItemLast, window, cx| this.on_item_edge(true, window, cx)))
             .child(transcript)
-            .child(canvas(move |area, _, _| viewport.set(Some(area)), |_, _, _, _| {}).absolute().top_0().left_0().size_full())
+            // 画在所有行之后：行在自己的绘制回调里记下当时的帧号，比这里加过之后的帧号小一，就是上一帧画出来的。
+            .child(
+                canvas(move |area, _, _| viewport.set(Some(area)), move |_, _, _, _| paint_seq.set(paint_seq.get() + 1))
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full(),
+            )
             .children(jump)
             .when(fade > 0., |area| {
                 area.child(
@@ -3053,17 +3170,31 @@ impl ConversationView {
                 let stop = self.current_message.filter(|current| *current < self.transcript.rows.len());
                 stop.map_or(self.last_message_row == Some(index), |stop| stop == index)
             }
-            _ => false,
+            Some(_) => false,
+            // 运行期间列表末尾的状态行。
+            None => self.is_status_row(index),
         }
     }
 
-    /// `from` 之后（`forward`）或之前第一行可能有 Tab 停靠点的行。
-    fn next_tab_row(&self, from: usize, forward: bool) -> Option<usize> {
-        if forward {
-            (from + 1..self.transcript.rows.len()).find(|index| self.row_may_have_tab_stop(*index))
-        } else {
-            (0..from).rev().find(|index| self.row_may_have_tab_stop(*index))
-        }
+    /// 这一行里可能有方向键走得到的项：每条消息都算（不只是 Tab 停靠点那一条），其余同 [`Self::row_may_have_tab_stop`]。
+    fn row_may_have_nav_item(&self, index: usize) -> bool {
+        self.transcript.rows.get(index).is_some_and(is_message) || self.row_may_have_tab_stop(index)
+    }
+
+    /// 第 `index` 行是运行期间列表末尾的状态行。
+    fn is_status_row(&self, index: usize) -> bool {
+        self.status_row && index == self.transcript.rows.len()
+    }
+
+    /// 列表里一共几行（运行期间包括末尾的状态行）。
+    fn item_count(&self) -> usize {
+        self.transcript.rows.len() + usize::from(self.status_row)
+    }
+
+    /// `from` 之后（`forward`）或之前第一行可能有 Tab 停靠点（`arrow` 时：方向键走得到的项）的行。
+    fn next_tab_row(&self, from: usize, forward: bool, arrow: bool) -> Option<usize> {
+        let candidate = |index: &usize| if arrow { self.row_may_have_nav_item(*index) } else { self.row_may_have_tab_stop(*index) };
+        if forward { (from + 1..self.item_count()).find(candidate) } else { (0..from.min(self.item_count())).rev().find(candidate) }
     }
 
     /// 第 `index` 行不完全在视口里时把它滚进来（停在顶上）。
@@ -3110,24 +3241,17 @@ impl ConversationView {
             return;
         }
         let outside = window.focused(cx);
-        if let Some(target) = self.next_tab_row(from, forward) {
-            self.tab_into_row(target, forward, outside, 0, window, cx);
+        if let Some(target) = self.next_tab_row(from, forward, false) {
+            self.tab_into_row(PendingTab { row: target, forward, outside, attempts: 0, arrow: false }, window, cx);
         }
     }
 
     /// 把第 `target` 行滚出来，焦点先放在这一行上；它画出来之后（`render_row` 里登记的绘制回调）
     /// 再走进去，见 [`Self::finish_tab_into_row`]。
-    fn tab_into_row(
-        &mut self,
-        target: usize,
-        forward: bool,
-        outside: Option<FocusHandle>,
-        attempts: usize,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn tab_into_row(&mut self, pending: PendingTab, window: &mut Window, cx: &mut Context<Self>) {
+        let target = pending.row;
         let handle = self.row_handle(target, cx);
-        self.pending_tab = Some(PendingTab { row: target, forward, outside, attempts });
+        self.pending_tab = Some(pending);
         self.list.update(cx, |list, cx| list.scroll_to_item(target, cx));
         handle.focus(window, cx);
         cx.notify();
@@ -3136,12 +3260,30 @@ impl ConversationView {
     /// 第 `target` 行画出来了（这一帧画完之后调用，Tab 顺序里已经有它的控件）：走到它里面的第一个
     /// （Shift+Tab 时最后一个）控件；它里面没有控件就接着找下一行，都没有就照常走出列表。
     fn finish_tab_into_row(&mut self, target: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(PendingTab { forward, outside, attempts, .. }) = self.pending_tab.take_if(|pending| pending.row == target) else {
+        let Some(PendingTab { forward, outside, attempts, arrow, .. }) = self.pending_tab.take_if(|pending| pending.row == target) else {
             return;
         };
         let handle = self.row_handle(target, cx);
         // 这期间焦点被别的操作移走了（点了别处、按了别的键）：不再接着走。
         if !handle.is_focused(window) {
+            return;
+        }
+        if arrow {
+            // 方向键：按这一行登记的顺序取第一项（往上走时最后一项）；没有就接着找下一行，都没有就停在原来那一项上。
+            let item = self.nav_items.borrow().get(&target).and_then(|items| if forward { items.first() } else { items.last() }).cloned();
+            match item {
+                Some(item) => self.focus_item(target, &item, window, cx),
+                None => match self.next_tab_row(target, forward, true).filter(|_| attempts + 1 < TAB_SEARCH_LIMIT) {
+                    Some(next) => {
+                        self.tab_into_row(PendingTab { row: next, forward, outside, attempts: attempts + 1, arrow: true }, window, cx)
+                    }
+                    None => {
+                        if let Some(outside) = outside {
+                            outside.focus(window, cx);
+                        }
+                    }
+                },
+            }
             return;
         }
         window.focus_next(cx);
@@ -3166,8 +3308,10 @@ impl ConversationView {
         };
         match landed {
             Some(row) => self.request_reveal(row, cx),
-            None => match self.next_tab_row(target, forward).filter(|_| attempts + 1 < TAB_SEARCH_LIMIT) {
-                Some(next) => self.tab_into_row(next, forward, outside, attempts + 1, window, cx),
+            None => match self.next_tab_row(target, forward, false).filter(|_| attempts + 1 < TAB_SEARCH_LIMIT) {
+                Some(next) => {
+                    self.tab_into_row(PendingTab { row: next, forward, outside, attempts: attempts + 1, arrow: false }, window, cx)
+                }
                 // 后面（前面）的行里都没有控件：照常走出列表。
                 None => match outside {
                     Some(outside) => outside.focus(window, cx),
@@ -3175,6 +3319,103 @@ impl ConversationView {
                 },
             },
         }
+    }
+
+    /// 焦点在哪一行的第几项上（按 `nav_items` 登记的顺序）。焦点在一项里面的控件上也算这一项。
+    fn focused_item(&self, window: &Window, cx: &App) -> Option<(usize, usize)> {
+        let items = self.nav_items.borrow();
+        let find = |exact: bool| {
+            items.iter().find_map(|(row, handles)| {
+                handles
+                    .iter()
+                    .position(|handle| if exact { handle.is_focused(window) } else { handle.contains_focused(window, cx) })
+                    .map(|position| (*row, position))
+            })
+        };
+        find(true).or_else(|| find(false))
+    }
+
+    /// 第 `row` 行上一帧画出来了（它里面的项在画面上、可以直接聚焦）。
+    fn row_on_screen(&self, row: usize) -> bool {
+        self.row_painted.borrow().get(&row).is_some_and(|painted| painted + 1 == self.paint_seq.get())
+    }
+
+    /// 把焦点放到第 `row` 行里的一项上：需要的话把这一行滚进视口；是消息的话它就成了 Tab 停靠点。
+    fn focus_item(&mut self, row: usize, item: &FocusHandle, window: &mut Window, cx: &mut Context<Self>) {
+        if self.transcript.rows.get(row).is_some_and(is_message) && self.message_focus.get(&row) == Some(item) {
+            self.current_message = Some(row);
+        }
+        item.focus(window, cx);
+        self.request_reveal(row, cx);
+    }
+
+    /// 走到第 `row` 行的第一项（`forward`）或最后一项。这一行在画面上就直接去，不然先把它滚出来（同 Tab）。
+    fn step_into_row(&mut self, row: usize, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let item = self
+            .row_on_screen(row)
+            .then(|| self.nav_items.borrow().get(&row).and_then(|items| if forward { items.first() } else { items.last() }).cloned())
+            .flatten();
+        match item {
+            Some(item) => self.focus_item(row, &item, window, cx),
+            None => {
+                let outside = window.focused(cx);
+                self.tab_into_row(PendingTab { row, forward, outside, attempts: 0, arrow: true }, window, cx);
+            }
+        }
+    }
+
+    /// ↑ / ↓：按顺序走到对话里的上一项、下一项（跨行时同 Tab，还没画出来的行先滚出来）。到头了就停住。
+    fn on_item_step(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.pending_reveal = None;
+        let (row, position) = match self.focused_item(window, cx) {
+            Some((row, position)) => (row, Some(position)),
+            // 焦点在行里一个没登记的控件上（插件画的控件）：从这一行接着走。
+            None => match self.focused_row(window, cx) {
+                Some(row) => (row, None),
+                None => return,
+            },
+        };
+        if let Some(position) = position {
+            let next = if forward { position.checked_add(1) } else { position.checked_sub(1) };
+            let item = next.and_then(|next| self.nav_items.borrow().get(&row).and_then(|items| items.get(next)).cloned());
+            if let Some(item) = item {
+                self.focus_item(row, &item, window, cx);
+                return;
+            }
+        }
+        if let Some(target) = self.next_tab_row(row, forward, true) {
+            self.step_into_row(target, forward, window, cx);
+        }
+    }
+
+    /// Home / End：对话里的第一项、最后一项。
+    fn on_item_edge(&mut self, last: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.pending_reveal = None;
+        let count = self.item_count();
+        let target = if last {
+            (0..count).rev().find(|row| self.row_may_have_nav_item(*row))
+        } else {
+            (0..count).find(|row| self.row_may_have_nav_item(*row))
+        };
+        if let Some(target) = target {
+            // 往回找的方向：第一项从前往后找，最后一项从后往前找。
+            self.step_into_row(target, !last, window, cx);
+        }
+    }
+
+    /// 工具输出区里滚动 `delta`（正数往下）。已经到头、滚不动时返回 `false`。
+    fn scroll_tool_output(&mut self, call_id: &str, delta: Pixels, cx: &mut Context<Self>) -> bool {
+        let Some(scroll) = self.tool_scroll.borrow().get(call_id).cloned() else { return false };
+        let offset = scroll.offset();
+        let max = scroll.max_offset().y;
+        // 往下滚时偏移量变得更负。
+        let y = (offset.y - delta).clamp(-max, px(0.));
+        if y == offset.y {
+            return false;
+        }
+        scroll.set_offset(point(offset.x, y));
+        cx.notify();
+        true
     }
 
     /// 能用键盘走到的消息（用户消息、回复、提示）在记录里的位置。
@@ -3218,20 +3459,6 @@ impl ConversationView {
         });
     }
 
-    fn on_message_prev(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let target = self.message_rows().rfind(|row| *row < index);
-        if let Some(target) = target {
-            self.focus_message(target, window, cx);
-        }
-    }
-
-    fn on_message_next(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let target = self.message_rows().find(|row| *row > index);
-        if let Some(target) = target {
-            self.focus_message(target, window, cx);
-        }
-    }
-
     fn copy_message(&mut self, index: usize, cx: &mut Context<Self>) {
         if let Some(text) = self.transcript.rows.get(index).and_then(message_plain) {
             cx.write_to_clipboard(ClipboardItem::new_string(text));
@@ -3242,7 +3469,7 @@ impl ConversationView {
     /// 一行内容，居中并限制最大宽度。
     ///
     /// 消息（用户消息、回复、提示）可以获得焦点：读屏软件读出全文（Markdown 已去掉标记），
-    /// ↑ / ↓ / Home / End 在消息之间移动，Ctrl+C 复制整条，Esc 回到输入框。
+    /// ↑ / ↓ 在对话的各项（消息、思考、工具卡片里的控件、状态行）之间移动，Home / End 到首尾，Ctrl+C 复制整条，Esc 回到输入框。
     /// 列表里只有一条消息是 Tab 停靠点（上次停留的那条，默认最后一条），Tab 不会在长对话里一条条走。
     fn render_row(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         #[cfg(test)]
@@ -3256,17 +3483,19 @@ impl ConversationView {
             let text = text.to_owned();
             self.reply_state(index, &text, cx);
         }
+        // 这一行里能获得焦点的项，画的时候按顺序重新登记（见 `nav_items`）。
+        self.nav_items.borrow_mut().remove(&index);
         // 列表的行数在 `sync_rows` 里与记录对齐；运行期间多出来的最后一行是状态行，其余万一不一致的画成空的。
-        let Some(row) = self.transcript.rows.get(index) else {
-            if index == self.transcript.rows.len() && self.is_running() {
-                return self.render_status_row(cx);
+        let (content, label) = match self.transcript.rows.get(index) {
+            Some(row) => {
+                // 读屏软件没连着时不拼名称：回复的名称是去掉 Markdown 标记的全文，正在输出的那一行每一帧都要重算一遍，
+                // 没人读的时候白算（无障碍树也不建）。消息照样可以获得焦点。
+                let label = if window.is_a11y_active() { message_text(row) } else { is_message(row).then(String::new) };
+                (self.render_row_content(index, row, window, cx), label)
             }
-            return div().into_any_element();
+            None if index == self.transcript.rows.len() && self.is_running() => (self.render_status_row(index, window, cx), None),
+            None => return div().into_any_element(),
         };
-        // 读屏软件没连着时不拼名称：回复的名称是去掉 Markdown 标记的全文，正在输出的那一行每一帧都要重算一遍，
-        // 没人读的时候白算（无障碍树也不建）。消息照样可以获得焦点。
-        let label = if window.is_a11y_active() { message_text(row) } else { is_message(row).then(String::new) };
-        let content = self.render_row_content(index, row, window, cx);
         let content = match label {
             Some(label) => {
                 let p = palette(cx);
@@ -3274,6 +3503,8 @@ impl ConversationView {
                 let is_stop = stop.map_or_else(|| self.last_message_row == Some(index), |stop| stop == index);
                 let focus = self.message_handle(index, cx).tab_stop(is_stop);
                 let focused = focus.is_focused(window);
+                // 消息本身是这一行的第一项（行里别的项都画在它里面）。
+                self.nav_items.borrow_mut().entry(index).or_default().insert(0, focus.clone());
                 div()
                     .id(("message", index))
                     .key_context(MESSAGE_CONTEXT)
@@ -3303,20 +3534,6 @@ impl ConversationView {
                             this.claim_message_focus(index, window, cx);
                         }
                     }))
-                    .on_action(cx.listener(move |this, _: &MessagePrev, window, cx| this.on_message_prev(index, window, cx)))
-                    .on_action(cx.listener(move |this, _: &MessageNext, window, cx| this.on_message_next(index, window, cx)))
-                    .on_action(cx.listener(|this, _: &MessageFirst, window, cx| {
-                        let first = this.message_rows().next();
-                        if let Some(first) = first {
-                            this.focus_message(first, window, cx);
-                        }
-                    }))
-                    .on_action(cx.listener(|this, _: &MessageLast, window, cx| {
-                        let last = this.message_rows().next_back();
-                        if let Some(last) = last {
-                            this.focus_message(last, window, cx);
-                        }
-                    }))
                     .on_action(cx.listener(move |this, _: &MessageCopy, window, cx| {
                         // 用鼠标选了一段文字：复制选中的部分（交给组件库根上的复制），而不是整条消息。
                         if gpui_kit::base::TextSelection::has_selection(window, cx) {
@@ -3339,6 +3556,8 @@ impl ConversationView {
         // Tab 正等着这一行画出来：画完这一帧再走进去。
         let pending = self.pending_tab.as_ref().is_some_and(|pending| pending.row == index).then(|| cx.entity().downgrade());
         let reveal = (self.pending_reveal == Some(index)).then(|| cx.entity().downgrade());
+        let painted = self.row_painted.clone();
+        let paint_seq = self.paint_seq.clone();
         let row = div()
             .id(("row", index))
             .track_focus(&row_focus)
@@ -3356,6 +3575,7 @@ impl ConversationView {
                         bounds.borrow_mut().insert(index, area);
                     },
                     move |_, _, window, cx| {
+                        painted.borrow_mut().insert(index, paint_seq.get());
                         if let Some(view) = pending.clone() {
                             window.defer(cx, move |window, cx| {
                                 view.update(cx, |this, cx| this.finish_tab_into_row(index, window, cx)).ok();
@@ -3462,29 +3682,40 @@ impl ConversationView {
         }
     }
 
-    /// 运行期间常驻在消息列表末尾的一行：加载图标，右边是实时状态（思考中、正在执行某个工具、等待审批……）。
-    fn render_status_row(&self, cx: &mut Context<Self>) -> AnyElement {
+    /// 运行期间常驻在消息列表末尾的一行（第 `index` 行）：加载图标，右边是实时状态（思考中、正在执行某个工具、等待审批……）。
+    ///
+    /// 能获得焦点（Tab、方向键走得到），读屏软件读出当前状态；状态变化时另外播报（见 [`Self::announce_status`]）。
+    fn render_status_row(&self, index: usize, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let p = palette(cx);
         let label = self.status_label();
-        div()
-            .w_full()
-            .max_w(px(size::CONTENT_MAX_WIDTH))
-            .mx_auto()
-            .px(px(space::XXL))
-            .child(
-                h_flex()
-                    .id("working-status")
-                    .role(Role::Status)
-                    .aria_label(label.clone())
-                    .min_h(px(size::LIST_ITEM))
-                    .gap(px(space::S))
-                    .items_center()
-                    .text_caption()
-                    .text_color(p.text_secondary)
-                    .child(motion::spinner("working-spinner", size::ICON_SM, p.text_secondary))
-                    .child(div().min_w(px(0.)).truncate().child(label)),
-            )
+        let focus = self.nav_handle(index, ItemKey::Status, cx);
+        let focused = focus.is_focused(window);
+        h_flex()
+            .id("working-status")
+            .track_focus(&focus)
+            .role(Role::Status)
+            .aria_label(label.clone())
+            .min_h(px(size::LIST_ITEM))
+            .gap(px(space::S))
+            .items_center()
+            .px(px(space::XS))
+            .rounded(px(radius::LG))
+            .border_2()
+            .border_color(transparent_black())
+            .relative()
+            .map(|status| with_focus_ring(status, focused, radius::LG, window, &p))
+            .text_caption()
+            .text_color(p.text_secondary)
+            .child(motion::spinner("working-spinner", size::ICON_SM, p.text_secondary))
+            .child(div().min_w(px(0.)).truncate().child(label))
             .into_any_element()
+    }
+
+    /// 第 `row` 行里一项（`key`）的焦点句柄，并按画的顺序登记到这一行里（方向键按这个顺序走）。
+    fn nav_handle(&self, row: usize, key: ItemKey, cx: &mut App) -> FocusHandle {
+        let handle = self.item_focus.borrow_mut().entry(key).or_insert_with(|| cx.focus_handle().tab_stop(true)).clone();
+        self.nav_items.borrow_mut().entry(row).or_default().push(handle.clone());
+        handle
     }
 
     /// 状态行的文字：等审批优先，否则按 [`Activity`]。
@@ -3496,12 +3727,48 @@ impl ConversationView {
             Activity::Waiting => t!("status.waiting").to_string(),
             Activity::Thinking => t!("status.thinking").to_string(),
             Activity::Writing => t!("status.writing").to_string(),
-            Activity::Tool(name) => {
-                let tool = tool_description(name).unwrap_or_else(|| name.to_string());
-                t!("status.tool", tool = tool).to_string()
+            Activity::Tool(action) => self.action_label(action, false),
+            Activity::Done { action, failed: false } => self.action_label(action, true),
+            Activity::Done { action, failed: true } => {
+                let tool = tool_description(&action.name).unwrap_or_else(|| action.name.to_string());
+                t!("status.failed", tool = tool).to_string()
             }
             Activity::Retrying(attempt) => t!("status.retrying", attempt = attempt).to_string(),
         }
+    }
+
+    /// 状态行里说一次工具调用：正在做（`done` 为假）或做完了什么，带上对象——“正在读取 src/main.rs”“已编辑 src/lib.rs”
+    /// “运行了 echo hello”；对象太长或没有时只说做了什么（“运行了命令”）。插件、MCP 的工具说工具名。
+    fn action_label(&self, action: &ToolAction, done: bool) -> String {
+        let name = &*action.name;
+        if !STATUS_TOOLS.contains(&name) {
+            let tool = tool_description(name).unwrap_or_else(|| name.to_owned());
+            return if done { t!("status.done_other", tool = tool) } else { t!("status.tool", tool = tool) }.to_string();
+        }
+        let phase = if done { "done" } else { "running" };
+        match &action.target {
+            Some(target) => {
+                let target = self.display_target(name, target);
+                let key = format!("status.{name}.{phase}");
+                t!(key.as_str(), target = target).to_string()
+            }
+            None => {
+                let key = format!("status.{name}.{phase}_bare");
+                t!(key.as_str()).to_string()
+            }
+        }
+    }
+
+    /// 路径在工作区里时去掉工作区前缀（模型常给绝对路径），其余原样。
+    fn display_target(&self, name: &str, target: &str) -> String {
+        let is_path = matches!(name, "read_file" | "read_image" | "write_file" | "edit_file" | "list_dir");
+        if let Some(workspace) = self.workspace.as_deref().filter(|_| is_path)
+            && let Ok(relative) = std::path::Path::new(target).strip_prefix(workspace)
+            && !relative.as_os_str().is_empty()
+        {
+            return relative.display().to_string();
+        }
+        target.to_owned()
     }
 
     /// 一段连续的思考与工具调用：收起时是一行摘要（“思考过程 · 3 次工具调用”），点开后逐项列出。
@@ -3528,6 +3795,7 @@ impl ConversationView {
             .flatten()
             .map(|tool| tool_description(&tool.name).unwrap_or_else(|| tool.name.to_string()));
         let header = pressable(("work-header", index), &p)
+            .track_focus(&self.nav_handle(index, ItemKey::WorkHeader(index), cx))
             .accessibility_label(title.clone())
             .aria_expanded(group.expanded)
             .rounded(px(radius::LG))
@@ -3573,19 +3841,34 @@ impl ConversationView {
         let mut column = v_flex().my(px(-space::XS)).gap(px(space::XS)).child(h_flex().child(header));
         if group.expanded {
             let items = group.items.iter().enumerate().map(|(item, entry)| match entry {
-                WorkItem::Thinking(thought) => div()
-                    .w_full()
-                    .text_body()
-                    .text_color(p.text_secondary)
-                    .child(readable_with_id(
-                        SharedString::from(format!("thinking-{index}-{item}")),
-                        match thought {
-                            // 定稿的思考共用事件里的文本；流式中的每帧拷一份（只在展开时）。
-                            Thought::Done(text) => SharedString::from(text.clone()),
-                            Thought::Live(_) => SharedString::from(thought.text().to_owned()),
-                        },
-                    ))
-                    .into_any_element(),
+                WorkItem::Thinking(thought) => {
+                    // 定稿的思考共用事件里的文本；流式中的每帧拷一份（只在展开时）。
+                    let text = match thought {
+                        Thought::Done(text) => SharedString::from(text.clone()),
+                        Thought::Live(_) => SharedString::from(thought.text().to_owned()),
+                    };
+                    // 每段思考都能获得焦点（Tab、方向键走得到），读屏软件读出全文。
+                    let focus = self.nav_handle(index, ItemKey::Thought(index, item), cx);
+                    let focused = focus.is_focused(window);
+                    div()
+                        .id(SharedString::from(format!("thought-{index}-{item}")))
+                        .track_focus(&focus)
+                        .role(Role::Article)
+                        .when(window.is_a11y_active(), |thought| {
+                            thought.aria_label(t!("work.thought_label", text = text.as_ref()).to_string())
+                        })
+                        .w_full()
+                        .px(px(space::XS))
+                        .rounded(px(radius::LG))
+                        .border_2()
+                        .border_color(transparent_black())
+                        .relative()
+                        .map(|thought| with_focus_ring(thought, focused, radius::LG, window, &p))
+                        .text_body()
+                        .text_color(p.text_secondary)
+                        .child(readable_with_id(SharedString::from(format!("thinking-{index}-{item}")), text))
+                        .into_any_element()
+                }
                 WorkItem::Tool(tool) => div().w_full().child(self.render_tool(index, item, tool, window, cx)).into_any_element(),
             });
             let body = v_flex().gap(px(space::S)).ml(px(space::S)).pl(px(space::M)).border_l_2().border_color(p.border).children(items);
@@ -3625,7 +3908,9 @@ impl ConversationView {
         let toggle_id = tool.call_id.clone();
         // 运行结束后标题才能展开、折叠输出；读屏软件读出状态，并把参数作为补充说明。
         let expandable = matches!(tool.status, ToolStatus::Done { .. });
+        let call = tool.call_id.clone();
         let header = pressable(id("tool-header"), &p)
+            .track_focus(&self.nav_handle(index, ItemKey::ToolHeader(call.clone()), cx))
             .accessibility_label(match tool_description(&tool.name) {
                 Some(desc) => format!("{} {}", desc, status),
                 None => format!("{} {}", tool.name, status),
@@ -3701,10 +3986,18 @@ impl ConversationView {
         // 工具交回的图片：缩略图，一直显示（模型看到的也是这些）。图片在事件到达时已经解码，这里直接画。
         if !tool.images.is_empty() {
             let thumbnails = tool.images.iter().enumerate().map(|(image_index, image)| {
+                let focus = self.nav_handle(index, ItemKey::ToolImage(call.clone(), image_index), cx);
+                let focused = focus.is_focused(window);
                 div()
                     .id(SharedString::from(format!("tool-image-{index}-{item}-{image_index}")))
+                    .track_focus(&focus)
                     .role(Role::Image)
                     .aria_label(t!("tool.image", index = image_index + 1).to_string())
+                    .rounded(px(radius::MD))
+                    .border_2()
+                    .border_color(transparent_black())
+                    .relative()
+                    .map(|thumbnail| with_focus_ring(thumbnail, focused, radius::MD, window, &p))
                     .child(img(image.clone()).max_w_full().w(px(160.)))
             });
             tool_card = tool_card.child(divider(&p)).child(h_flex().flex_wrap().gap(px(space::S)).p(px(space::S)).children(thumbnails));
@@ -3713,13 +4006,23 @@ impl ConversationView {
         // 终端面板：命令运行期间显示实时输出的最后几行，结束后折叠成结果。
         if tool_shows_live(tool) {
             let tail = tail_lines(&tool.live, LIVE_LINES);
+            let focus = self.nav_handle(index, ItemKey::ToolLive(call.clone()), cx);
+            let focused = focus.is_focused(window);
             let live = v_flex().child(divider(&p)).child(
                 div()
+                    .id(id("live-panel"))
+                    .track_focus(&focus)
+                    .role(Role::Group)
+                    .aria_label(t!("tool.live_label").to_string())
+                    .border_2()
+                    .border_color(transparent_black())
+                    .relative()
+                    .map(|live| with_focus_ring(live, focused, 0., window, &p))
                     .px(px(space::M))
                     .py(px(space::S))
                     .bg(p.sunken)
                     .text_mono(mono.clone())
-                    .child(readable_with_id(id("live-output"), tail)),
+                    .child(readable_with_id(id("live-output"), tail.clone())),
             );
             tool_card = tool_card.child(live);
         }
@@ -3728,7 +4031,50 @@ impl ConversationView {
         if tool.expanded
             && let ToolStatus::Done { output, .. } = &tool.status
         {
-            let body = div().id(id("tool-output")).max_h(px(320.)).overflow_y_scroll().bg(p.sunken).text_mono(mono);
+            // 输出区能获得焦点：读屏软件读出它是“工具输出”，键盘能滚动它（见 `TOOL_OUTPUT_CONTEXT`）。
+            let focus = self.nav_handle(index, ItemKey::ToolOutput(call.clone()), cx);
+            let focused = focus.is_focused(window);
+            let scroll = self.tool_scroll.borrow_mut().entry(call.clone()).or_default().clone();
+            let (up, down) = (call.clone(), call.clone());
+            let body = div()
+                .id(id("tool-output"))
+                .key_context(TOOL_OUTPUT_CONTEXT)
+                .track_focus(&focus)
+                .role(Role::Group)
+                .aria_label(t!("tool.output_label").to_string())
+                .border_2()
+                .border_color(transparent_black())
+                .map(|body| with_focus_ring(body, focused, 0., window, &p))
+                .max_h(px(320.))
+                .overflow_y_scroll()
+                .track_scroll(&scroll)
+                // ↑ ↓ 先滚动输出区，滚到头了交给外层，走到上一项、下一项；PageUp / PageDown 只滚动。
+                .on_action(cx.listener(move |this, _: &ToolOutputLineUp, _, cx| {
+                    if !this.scroll_tool_output(&up, px(-TOOL_OUTPUT_LINE), cx) {
+                        cx.propagate();
+                    }
+                }))
+                .on_action(cx.listener(move |this, _: &ToolOutputLineDown, _, cx| {
+                    if !this.scroll_tool_output(&down, px(TOOL_OUTPUT_LINE), cx) {
+                        cx.propagate();
+                    }
+                }))
+                .on_action(cx.listener({
+                    let call = call.clone();
+                    move |this, _: &ToolOutputPageUp, _, cx| {
+                        let page = this.tool_scroll.borrow().get(&call).map_or(px(0.), |scroll| scroll.bounds().size.height);
+                        this.scroll_tool_output(&call, -page, cx);
+                    }
+                }))
+                .on_action(cx.listener({
+                    let call = call.clone();
+                    move |this, _: &ToolOutputPageDown, _, cx| {
+                        let page = this.tool_scroll.borrow().get(&call).map_or(px(0.), |scroll| scroll.bounds().size.height);
+                        this.scroll_tool_output(&call, page, cx);
+                    }
+                }))
+                .bg(p.sunken)
+                .text_mono(mono);
             let plugin_body = plugin_card
                 .and_then(|card| card.body.as_ref())
                 .map(|tree| crate::plugin_page::static_tree(tree, &format!("tool-card-{index}-{item}"), cx));
@@ -3762,6 +4108,9 @@ const BRIEF_CHARS: usize = 80;
 fn tool_shows_live(tool: &ToolRow) -> bool {
     tool.status == ToolStatus::Running && !tool.live.is_empty()
 }
+
+/// 状态行里有专门说法（`status.<工具>.*`）的内置工具。
+const STATUS_TOOLS: [&str; 9] = ["read_file", "read_image", "write_file", "edit_file", "run_shell", "list_dir", "glob", "grep", "delegate"];
 
 /// 内置工具的一句话说明（跟随界面语言）；别的工具（插件、MCP）没有说明，显示原名。
 fn tool_description(name: &str) -> Option<String> {
@@ -4227,6 +4576,28 @@ struct PendingTab {
     outside: Option<FocusHandle>,
     /// 已经试过几行。
     attempts: usize,
+    /// 方向键（而不是 Tab）走进这一行：画出来之后按登记的顺序（`nav_items`）取第一项或最后一项，
+    /// 不走系统的 Tab 顺序（消息只有一条是 Tab 停靠点，Tab 顺序会跳过其余的消息）。
+    arrow: bool,
+}
+
+/// 对话里除消息以外能获得焦点的一项（消息的焦点在 `message_focus` 里）。焦点句柄按它存，
+/// 跨帧保持不变：焦点停在某一项上时重画不会把焦点弄丢。
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum ItemKey {
+    /// 思考与工具调用分组的标题（第几行）。
+    WorkHeader(usize),
+    /// 分组里的一段思考（第几行、组内第几项）。
+    Thought(usize, usize),
+    /// 工具卡片的标题、缩略图、实时输出、展开的输出（按调用 id）。
+    ToolHeader(String),
+    ToolImage(String, usize),
+    ToolLive(String),
+    ToolOutput(String),
+    /// 一轮结束处的按钮（第几行、哪个按钮）。
+    Footer(usize, &'static str),
+    /// 运行期间列表末尾的状态行。
+    Status,
 }
 
 /// JS 插件加在输入卡片上方的一个面板。
@@ -4954,8 +5325,8 @@ mod menu_tests {
         });
         draw(cx, fixture.window);
         assert_eq!(counts(cx), (2, 3));
-        let tool = super::tool_description("read_file").unwrap();
-        assert_eq!(cx.update(|cx| view.read(cx).status_label()), rust_i18n::t!("status.tool", tool = tool).to_string());
+        // 参数里没有路径：只说在做什么。
+        assert_eq!(cx.update(|cx| view.read(cx).status_label()), rust_i18n::t!("status.read_file.running_bare").to_string());
 
         step(cx, fixture.window, |_, cx| {
             view.update(cx, |view, cx| {
@@ -4966,6 +5337,322 @@ mod menu_tests {
         });
         draw(cx, fixture.window);
         assert_eq!(counts(cx), (2, 2));
+    }
+
+    /// 运行中的一轮：用户消息、展开的分组（一段思考 + 一个展开了输出的工具调用）、正在输出的回复，末尾是状态行。
+    /// 工具输出 `output_lines` 行。
+    fn running_turn(cx: &mut TestAppContext, fixture: &Fixture, output_lines: usize) {
+        use dshr_agent::{Chunk, LiveEvent};
+        use dshr_core::{EventBody, SessionEvent};
+        let durable = |body| LiveEvent::Durable(Arc::new(SessionEvent { seq: 0, time: 0, body }));
+        let output: Vec<String> = (0..output_lines).map(|line| format!("第 {line} 行输出")).collect();
+        let view = fixture.view.clone();
+        step(cx, fixture.window, |_, cx| {
+            view.update(cx, |view, cx| {
+                view.session_id = Some("test".into());
+                view.cancel = Some(tokio_util::sync::CancellationToken::new());
+                view.transcript.apply(&durable(EventBody::UserMessage { text: "你好".into() }));
+                view.transcript.apply(&LiveEvent::Chunk(Chunk::Thinking("想一想".into())));
+                view.transcript.apply(&durable(EventBody::ToolCall {
+                    call_id: "c1".into(),
+                    name: "read_file".into(),
+                    input: serde_json::json!({}).into(),
+                }));
+                view.transcript.apply(&durable(EventBody::ToolResult {
+                    call_id: "c1".into(),
+                    output: output.join("\n").into(),
+                    is_error: false,
+                }));
+                view.transcript.apply(&LiveEvent::Chunk(Chunk::Text("回答".into())));
+                assert!(view.transcript.toggle_group(1), "分组展开了");
+                assert!(view.transcript.toggle_tool("c1"), "工具输出展开了");
+                view.sync_rows(cx);
+                cx.notify();
+            })
+        });
+        draw(cx, fixture.window);
+        draw(cx, fixture.window);
+    }
+
+    /// 对话里按顺序能获得焦点的各项（第一项是用户消息，最后一项是状态行）。
+    fn conversation_items(cx: &mut TestAppContext, fixture: &Fixture) -> Vec<(&'static str, gpui_kit::FocusHandle)> {
+        use super::ItemKey;
+        cx.update(|cx| {
+            let view = fixture.view.read(cx);
+            let items = view.item_focus.borrow();
+            let item = |key: ItemKey| items.get(&key).cloned().unwrap_or_else(|| panic!("没有画出这一项"));
+            vec![
+                ("用户消息", view.message_focus[&0].clone()),
+                ("分组标题", item(ItemKey::WorkHeader(1))),
+                ("思考", item(ItemKey::Thought(1, 0))),
+                ("工具标题", item(ItemKey::ToolHeader("c1".into()))),
+                ("工具输出", item(ItemKey::ToolOutput("c1".into()))),
+                ("回复", view.message_focus[&2].clone()),
+                ("状态行", item(ItemKey::Status)),
+            ]
+        })
+    }
+
+    fn focused_item(cx: &mut TestAppContext, fixture: &Fixture, items: &[(&'static str, gpui_kit::FocusHandle)]) -> Option<&'static str> {
+        cx.update_window(fixture.window, |_, window, _| items.iter().find(|(_, handle)| handle.is_focused(window)).map(|(name, _)| *name))
+            .unwrap()
+    }
+
+    #[gpui::test]
+    fn arrow_keys_walk_every_item_in_the_conversation(cx: &mut TestAppContext) {
+        let fixture = open(cx, 1);
+        running_turn(cx, &fixture, 3);
+        let items = conversation_items(cx, &fixture);
+        let first = items[0].1.clone();
+        step(cx, fixture.window, |window, cx| first.focus(window, cx));
+        assert_eq!(focused_item(cx, &fixture, &items), Some("用户消息"));
+        // ↓ 依次走过每一项（输出只有几行、不用滚动），到状态行为止；再按 ↓ 停在状态行上。
+        for (name, _) in &items[1..] {
+            press_and_settle(cx, fixture.window, "down");
+            assert_eq!(focused_item(cx, &fixture, &items), Some(*name));
+        }
+        press_and_settle(cx, fixture.window, "down");
+        assert_eq!(focused_item(cx, &fixture, &items), Some("状态行"), "到底了不动");
+        // ↑ 原路走回去。
+        for (name, _) in items[..items.len() - 1].iter().rev() {
+            press_and_settle(cx, fixture.window, "up");
+            assert_eq!(focused_item(cx, &fixture, &items), Some(*name));
+        }
+        press_and_settle(cx, fixture.window, "up");
+        assert_eq!(focused_item(cx, &fixture, &items), Some("用户消息"), "到顶了不动");
+        // End / Home 到最后一项、第一项。
+        press_and_settle(cx, fixture.window, "end");
+        assert_eq!(focused_item(cx, &fixture, &items), Some("状态行"));
+        press_and_settle(cx, fixture.window, "home");
+        assert_eq!(focused_item(cx, &fixture, &items), Some("用户消息"));
+    }
+
+    #[gpui::test]
+    fn tab_reaches_thoughts_tool_output_and_the_status_line(cx: &mut TestAppContext) {
+        let fixture = open(cx, 1);
+        running_turn(cx, &fixture, 3);
+        let items = conversation_items(cx, &fixture);
+        let first = items[0].1.clone();
+        step(cx, fixture.window, |window, cx| first.focus(window, cx));
+        // 用户消息不是 Tab 停靠点（停靠点是最后一条消息），其余各项都是。
+        for name in ["分组标题", "思考", "工具标题", "工具输出", "回复", "状态行"] {
+            press_and_settle(cx, fixture.window, "tab");
+            assert_eq!(focused_item(cx, &fixture, &items), Some(name));
+        }
+        for name in ["回复", "工具输出", "工具标题", "思考", "分组标题"] {
+            press_and_settle(cx, fixture.window, "shift-tab");
+            assert_eq!(focused_item(cx, &fixture, &items), Some(name));
+        }
+    }
+
+    #[gpui::test]
+    fn tab_and_end_reach_the_status_line_from_far_above(cx: &mut TestAppContext) {
+        let fixture = open(cx, 1);
+        long_transcript(cx, &fixture, 30);
+        let view = fixture.view.clone();
+        step(cx, fixture.window, |_, cx| {
+            view.update(cx, |view, cx| {
+                view.cancel = Some(tokio_util::sync::CancellationToken::new());
+                view.sync_rows(cx);
+                view.list.update(cx, |list, cx| list.scroll_to_item(0, cx));
+                cx.notify();
+            })
+        });
+        draw(cx, fixture.window);
+        let status_row = cx.update(|cx| view.read(cx).transcript.rows.len());
+        // 从第一行开始按 End：状态行还没画出来，先滚出来再聚焦。
+        let first = cx.update(|cx| view.read(cx).message_focus.get(&0).cloned()).unwrap();
+        step(cx, fixture.window, |window, cx| first.focus(window, cx));
+        press_and_settle(cx, fixture.window, "end");
+        assert_eq!(focused_row(cx, &fixture), Some(status_row));
+        let status = cx.update(|cx| view.read(cx).item_focus.borrow().get(&super::ItemKey::Status).cloned()).unwrap();
+        assert!(cx.update_window(fixture.window, |_, window, _| status.is_focused(window)).unwrap());
+        // 一轮结束、状态行没了：焦点交给对话内容，不悬空。
+        step(cx, fixture.window, |_, cx| {
+            view.update(cx, |view, cx| {
+                view.cancel = None;
+                view.sync_rows(cx);
+                cx.notify();
+            })
+        });
+        draw(cx, fixture.window);
+        draw(cx, fixture.window);
+        let last = cx.update(|cx| view.read(cx).message_rows().next_back());
+        assert!(focused_row(cx, &fixture).is_some_and(|row| Some(row) == last), "焦点落到最后一条消息上");
+    }
+
+    #[gpui::test]
+    fn arrow_keys_scroll_tool_output_before_leaving_it(cx: &mut TestAppContext) {
+        let fixture = open(cx, 1);
+        running_turn(cx, &fixture, 200);
+        let items = conversation_items(cx, &fixture);
+        let output = items[4].1.clone();
+        step(cx, fixture.window, |window, cx| output.focus(window, cx));
+        let offset = |cx: &mut TestAppContext| cx.update(|cx| fixture.view.read(cx).tool_scroll.borrow()["c1"].offset().y);
+        assert_eq!(offset(cx), px(0.));
+        // ↓ 在输出区里滚动，焦点不动。
+        press_and_settle(cx, fixture.window, "down");
+        assert!(offset(cx) < px(0.), "往下滚了");
+        assert_eq!(focused_item(cx, &fixture, &items), Some("工具输出"));
+        press_and_settle(cx, fixture.window, "pagedown");
+        let paged = offset(cx);
+        assert!(paged < px(-TOOL_OUTPUT_LINE_PX), "PageDown 滚了一页：{paged:?}");
+        // 滚到底之后再按 ↓：走到下一项（回复）。
+        for _ in 0..200 {
+            press(cx, fixture.window, "pagedown");
+        }
+        press_and_settle(cx, fixture.window, "down");
+        assert_eq!(focused_item(cx, &fixture, &items), Some("回复"));
+    }
+
+    const TOOL_OUTPUT_LINE_PX: f32 = super::TOOL_OUTPUT_LINE;
+
+    #[gpui::test]
+    fn status_changes_are_announced_once_they_settle(cx: &mut TestAppContext) {
+        use dshr_agent::{Chunk, LiveEvent};
+        let fixture = open(cx, 1);
+        let view = fixture.view.clone();
+        let announced = |cx: &mut TestAppContext| cx.update(|cx| crate::announce::current(cx));
+        step(cx, fixture.window, |_, cx| {
+            view.update(cx, |view, cx| {
+                view.session_id = Some("test".into());
+                view.cancel = Some(tokio_util::sync::CancellationToken::new());
+                view.transcript.rows.push(super::Row::User { text: "你好".into(), attachments: Vec::new() });
+                view.sync_rows(cx);
+            })
+        });
+        cx.executor().advance_clock(super::STATUS_ANNOUNCE_DELAY * 2);
+        cx.run_until_parked();
+        // 刚发出时的“等待模型响应”不播报（发送时已经播报过）。
+        assert_ne!(announced(cx), rust_i18n::t!("status.waiting").to_string());
+        let apply = |cx: &mut TestAppContext, event: LiveEvent| {
+            step(cx, fixture.window, |_, cx| {
+                view.update(cx, |view, cx| {
+                    view.transcript.apply(&event);
+                    view.sync_rows(cx);
+                })
+            });
+        };
+        // 思考之后马上开始执行工具：只播报停下来的那一个。
+        apply(cx, LiveEvent::Chunk(Chunk::Thinking("想".into())));
+        cx.executor().advance_clock(super::STATUS_ANNOUNCE_DELAY / 3);
+        apply(
+            cx,
+            LiveEvent::Durable(Arc::new(dshr_core::SessionEvent {
+                seq: 1,
+                time: 0,
+                body: dshr_core::EventBody::ToolCall { call_id: "c".into(), name: "read_file".into(), input: serde_json::json!({}).into() },
+            })),
+        );
+        cx.executor().advance_clock(super::STATUS_ANNOUNCE_DELAY / 3);
+        cx.run_until_parked();
+        assert_ne!(announced(cx), rust_i18n::t!("status.thinking").to_string(), "还没稳定，不播报");
+        cx.executor().advance_clock(super::STATUS_ANNOUNCE_DELAY * 2);
+        cx.run_until_parked();
+        assert_eq!(announced(cx), rust_i18n::t!("status.read_file.running_bare").to_string());
+        // 一轮结束：还没到时间的播报作废。
+        apply(cx, LiveEvent::Chunk(Chunk::Thinking("再想".into())));
+        step(cx, fixture.window, |_, cx| {
+            view.update(cx, |view, cx| {
+                view.cancel = None;
+                view.sync_rows(cx);
+            })
+        });
+        cx.executor().advance_clock(super::STATUS_ANNOUNCE_DELAY * 2);
+        cx.run_until_parked();
+        assert_ne!(announced(cx), rust_i18n::t!("status.thinking").to_string());
+    }
+
+    /// 状态行说正在做什么、做完了什么，带上文件路径或命令：“正在读取 src/main.rs” → “已读取 src/main.rs”，
+    /// 模型开始下一步时留着，开始思考才换掉；长命令只说“运行了命令”；失败的说“执行失败”。
+    #[gpui::test]
+    fn status_line_names_the_file_or_command(cx: &mut TestAppContext) {
+        use dshr_agent::{Chunk, LiveEvent};
+        use dshr_core::{EventBody, SessionEvent};
+        let fixture = open(cx, 1);
+        let view = fixture.view.clone();
+        let workspace = cx.update(|cx| view.read(cx).workspace.clone()).unwrap();
+        let apply = |cx: &mut TestAppContext, event: LiveEvent| {
+            step(cx, fixture.window, |_, cx| {
+                view.update(cx, |view, cx| {
+                    view.transcript.apply(&event);
+                    view.sync_rows(cx);
+                })
+            });
+        };
+        let durable = |body| LiveEvent::Durable(Arc::new(SessionEvent { seq: 0, time: 0, body }));
+        let call = |id: &str, name: &str, input: serde_json::Value| {
+            durable(EventBody::ToolCall { call_id: id.into(), name: name.into(), input: input.into() })
+        };
+        let result = |id: &str, is_error: bool| durable(EventBody::ToolResult { call_id: id.into(), output: "ok".into(), is_error });
+        let label = |cx: &mut TestAppContext| cx.update(|cx| view.read(cx).status_label());
+        step(cx, fixture.window, |_, cx| {
+            view.update(cx, |view, cx| {
+                view.session_id = Some("test".into());
+                view.cancel = Some(tokio_util::sync::CancellationToken::new());
+                view.sync_rows(cx);
+            })
+        });
+        let t = |key: &str, target: &str| rust_i18n::t!(key, target = target).to_string();
+
+        // 工作区里的绝对路径显示成相对路径。
+        let path = workspace.join("src").join("main.rs");
+        let relative = std::path::Path::new("src").join("main.rs").display().to_string();
+        apply(cx, call("a", "read_file", serde_json::json!({ "path": path.display().to_string() })));
+        assert_eq!(label(cx), t("status.read_file.running", &relative));
+        apply(cx, result("a", false));
+        assert_eq!(label(cx), t("status.read_file.done", &relative));
+        // 模型开始下一步：还是“已读取”，开始思考才换掉。
+        apply(cx, durable(EventBody::StepStart { turn: 1, step: 2 }));
+        assert_eq!(label(cx), t("status.read_file.done", &relative));
+        apply(cx, LiveEvent::Chunk(Chunk::Thinking("嗯".into())));
+        assert_eq!(label(cx), rust_i18n::t!("status.thinking").to_string());
+
+        apply(cx, call("b", "edit_file", serde_json::json!({ "path": "src/lib.rs", "old_string": "a", "new_string": "b" })));
+        apply(cx, result("b", false));
+        assert_eq!(label(cx), t("status.edit_file.done", "src/lib.rs"));
+
+        // 短命令原样显示，长命令和多行脚本只说“运行了命令”。
+        apply(cx, call("c", "run_shell", serde_json::json!({ "command": "echo hello" })));
+        assert_eq!(label(cx), t("status.run_shell.running", "echo hello"));
+        apply(cx, result("c", false));
+        assert_eq!(label(cx), t("status.run_shell.done", "echo hello"));
+        let long = "cargo test --workspace --locked -- --nocapture --test-threads 1";
+        assert!(long.chars().count() > crate::transcript::STATUS_COMMAND_CHARS);
+        for (id, command) in [("d", long), ("e", "cd src\nls")] {
+            apply(cx, call(id, "run_shell", serde_json::json!({ "command": command })));
+            assert_eq!(label(cx), rust_i18n::t!("status.run_shell.running_bare").to_string());
+            apply(cx, result(id, false));
+            assert_eq!(label(cx), rust_i18n::t!("status.run_shell.done_bare").to_string());
+        }
+
+        // 失败的调用、插件的工具。
+        apply(cx, call("f", "grep", serde_json::json!({ "pattern": "TODO" })));
+        assert_eq!(label(cx), t("status.grep.running", "TODO"));
+        apply(cx, result("f", true));
+        let grep = super::tool_description("grep").unwrap();
+        assert_eq!(label(cx), rust_i18n::t!("status.failed", tool = grep).to_string());
+        apply(cx, call("g", "my_plugin_tool", serde_json::json!({})));
+        assert_eq!(label(cx), rust_i18n::t!("status.tool", tool = "my_plugin_tool").to_string());
+        apply(cx, result("g", false));
+        assert_eq!(label(cx), rust_i18n::t!("status.done_other", tool = "my_plugin_tool").to_string());
+    }
+
+    /// 每个有专门说法的工具、每种语言都有四句文案（缺了 `t!` 会原样返回键名）。
+    #[test]
+    fn every_status_phrase_is_translated() {
+        for locale in rust_i18n::available_locales!() {
+            for tool in super::STATUS_TOOLS {
+                for phase in ["running", "done", "running_bare", "done_bare"] {
+                    let key = format!("status.{tool}.{phase}");
+                    let text = rust_i18n::t!(key.as_str(), locale = locale, target = "@@target@@").to_string();
+                    assert!(!text.contains("status."), "{locale} 缺少 {key}");
+                    if !phase.ends_with("bare") && tool != "delegate" {
+                        assert!(text.contains("@@target@@"), "{locale} 的 {key} 没有 %{{target}}");
+                    }
+                }
+            }
+        }
     }
 
     #[gpui::test]
