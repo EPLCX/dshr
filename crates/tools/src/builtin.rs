@@ -57,6 +57,9 @@ impl Tool for ReadFile {
             Err(error) => return error,
         };
         let path = ctx.resolve(&input.path);
+        if dshr_core::image_media_type(&path).is_some() {
+            return ToolOutput::error(format!("{} is an image; use read_image to view it.", input.path));
+        }
         let start = input.offset.unwrap_or(1).max(1);
         let limit = input.limit.unwrap_or(usize::MAX);
         let read = tokio::task::spawn_blocking(move || read_numbered(&path, start, limit)).await;
@@ -129,6 +132,94 @@ fn read_numbered(path: &Path, start: usize, limit: usize) -> io::Result<String> 
         let _ = write!(out, "\n… [输出过长，已在第 {number} 行截断；用 offset / limit 分段读取其余部分]");
     }
     Ok(out)
+}
+
+pub struct ReadImage;
+
+#[derive(Deserialize)]
+struct ReadImageInput {
+    path: String,
+}
+
+/// `read_image` 单张图片的大小上限（与界面附件的图片上限一致）。
+pub const MAX_IMAGE_BYTES: u64 = 5 * 1024 * 1024;
+
+/// 按文件头判断图片格式；认不出的返回 `None`。扩展名与内容不符时以内容为准，
+/// 免得把坏数据当图片发给模型、整轮请求被拒。
+fn sniff_image(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some("image/png")
+    } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        Some("image/jpeg")
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        Some("image/gif")
+    } else if bytes.len() >= 12 && bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WEBP" {
+        Some("image/webp")
+    } else {
+        None
+    }
+}
+
+#[async_trait::async_trait]
+impl Tool for ReadImage {
+    fn name(&self) -> &str {
+        "read_image"
+    }
+
+    fn description(&self) -> &str {
+        "View an image file (png, jpeg, gif or webp, up to 5 MB): the image is attached to the result so you can \
+         see it. Use read_file for text files."
+    }
+
+    fn input_schema(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "path": {"type": "string", "description": "Image path, relative to the workspace or absolute."}
+            },
+            "required": ["path"]
+        })
+    }
+
+    fn access(&self, input: &Value, ctx: &ToolContext) -> Access {
+        input.get("path").and_then(Value::as_str).map_or(Access::Read, |path| ctx.read_access(path))
+    }
+
+    async fn execute(&self, input: Value, ctx: &ToolContext) -> ToolOutput {
+        let input: ReadImageInput = match parse(input) {
+            Ok(input) => input,
+            Err(error) => return error,
+        };
+        let path = ctx.resolve(&input.path);
+        if dshr_core::image_media_type(&path).is_none() {
+            return ToolOutput::error(format!("{} is not a supported image (png, jpg, jpeg, gif or webp).", input.path));
+        }
+        let read = tokio::task::spawn_blocking(move || -> io::Result<Vec<u8>> {
+            let size = std::fs::metadata(&path)?.len();
+            if size > MAX_IMAGE_BYTES {
+                return Err(io::Error::other(format!(
+                    "image is {:.1} MB, larger than the {} MB limit",
+                    size as f64 / 1024.0 / 1024.0,
+                    MAX_IMAGE_BYTES / 1024 / 1024
+                )));
+            }
+            std::fs::read(&path)
+        })
+        .await;
+        let bytes = match read {
+            Ok(Ok(bytes)) => bytes,
+            Ok(Err(error)) => return ToolOutput::error(format!("无法读取 {}: {error}", input.path)),
+            Err(error) => return ToolOutput::error(format!("无法读取 {}: {error}", input.path)),
+        };
+        let Some(media_type) = sniff_image(&bytes) else {
+            return ToolOutput::error(format!("{} is not a valid png, jpeg, gif or webp image.", input.path));
+        };
+        use base64::Engine as _;
+        let data = base64::engine::general_purpose::STANDARD.encode(&bytes);
+        // call_id 由 agent 在收事件时补上（工具这一层拿不到）。
+        ctx.emit_event(dshr_core::MEDIA_IMAGES, json!({"call_id": null, "images": [{"media_type": media_type, "data": data}]}));
+        ToolOutput::ok(format!("Image {} ({media_type}, {} KB) is attached below.", input.path, bytes.len().div_ceil(1024)))
+    }
 }
 
 pub struct WriteFile;
@@ -589,6 +680,48 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use super::*;
+
+    #[tokio::test]
+    async fn read_image_attaches_the_image() {
+        use base64::Engine as _;
+        let dir = tempfile::tempdir().unwrap();
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let mut ctx = ToolContext::new(dir.path().to_owned());
+        let sink = events.clone();
+        ctx.events = Some(crate::EventSink(Arc::new(move |kind, data| sink.lock().unwrap().push((kind, data)))));
+
+        let png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+        std::fs::write(dir.path().join("shot.png"), &png).unwrap();
+        let out = ReadImage.execute(json!({"path": "shot.png"}), &ctx).await;
+        assert!(!out.is_error, "{}", out.content);
+        assert!(out.content.contains("image/png"), "{}", out.content);
+        let events = std::mem::take(&mut *events.lock().unwrap());
+        let [(kind, data)] = &events[..] else { panic!("{events:?}") };
+        assert_eq!(kind, dshr_core::MEDIA_IMAGES);
+        assert_eq!(data["images"][0]["media_type"], "image/png");
+        let decoded = base64::engine::general_purpose::STANDARD.decode(data["images"][0]["data"].as_str().unwrap()).unwrap();
+        assert_eq!(decoded, png);
+
+        // 扩展名是 .png、内容其实是 JPEG：以内容为准。
+        std::fs::write(dir.path().join("mislabeled.png"), [0xFF, 0xD8, 0xFF, 0xE0]).unwrap();
+        let out = ReadImage.execute(json!({"path": "mislabeled.png"}), &ctx).await;
+        assert!(!out.is_error && out.content.contains("image/jpeg"), "{}", out.content);
+
+        // 不支持的扩展名、内容不是图片、太大、不存在：都报错。
+        std::fs::write(dir.path().join("a.bmp"), b"BM").unwrap();
+        assert!(ReadImage.execute(json!({"path": "a.bmp"}), &ctx).await.is_error);
+        std::fs::write(dir.path().join("fake.png"), b"not an image").unwrap();
+        assert!(ReadImage.execute(json!({"path": "fake.png"}), &ctx).await.is_error);
+        let big = std::fs::File::create(dir.path().join("big.png")).unwrap();
+        big.set_len(MAX_IMAGE_BYTES + 1).unwrap();
+        let out = ReadImage.execute(json!({"path": "big.png"}), &ctx).await;
+        assert!(out.is_error && out.content.contains("limit"), "{}", out.content);
+        assert!(ReadImage.execute(json!({"path": "missing.png"}), &ctx).await.is_error);
+
+        // read_file 读图片：提示改用 read_image。
+        let out = ReadFile.execute(json!({"path": "shot.png"}), &ctx).await;
+        assert!(out.is_error && out.content.contains("read_image"), "{}", out.content);
+    }
 
     #[tokio::test]
     async fn write_read_list() {

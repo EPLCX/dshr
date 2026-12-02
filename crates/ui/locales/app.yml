@@ -1302,6 +1302,17 @@ tool:
     es: "Leer un archivo"
     fr: "Lire un fichier"
     pt: "Ler um arquivo"
+  desc_read_image:
+    zh-CN: 查看图片
+    en: View an image
+    zh-HK: "睇圖片"
+    zh-TW: "檢視圖片"
+    de: "Bild ansehen"
+    el: "Προβολή εικόνας"
+    ja: "画像を見る"
+    es: "Ver una imagen"
+    fr: "Voir une image"
+    pt: "Ver uma imagem"
   desc_write_file:
     zh-CN: 写入文件
     en: Write a file

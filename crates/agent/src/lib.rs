@@ -715,8 +715,17 @@ impl Agent {
             let chunk = Chunk::ToolOutput { call_id: output_call.clone(), text: text.to_owned() };
             let _ = sink.send(LiveEvent::Chunk(chunk));
         })));
-        let emitted = call.emitted.clone();
-        ctx.events = Some(EventSink(Arc::new(move |kind, data| emitted.push(kind, data))));
+        let (emitted, event_call) = (call.emitted.clone(), call_id.to_owned());
+        ctx.events = Some(EventSink(Arc::new(move |kind, mut data| {
+            // 内置工具（如 `read_image`）拿不到 call_id：交回图片时补上，界面据此把图挂到对应的工具卡片上。
+            if kind == dshr_core::MEDIA_IMAGES
+                && let Some(object) = data.as_object_mut()
+                && object.get("call_id").is_none_or(serde_json::Value::is_null)
+            {
+                object.insert("call_id".into(), event_call.clone().into());
+            }
+            emitted.push(kind, data)
+        })));
         ctx
     }
 

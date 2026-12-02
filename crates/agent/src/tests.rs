@@ -496,6 +496,43 @@ async fn without_a_gate_every_call_asks() {
 }
 
 #[tokio::test]
+async fn read_image_attaches_the_image_to_the_call() {
+    let mut h = Harness::new();
+    std::fs::write(h.dir.path().join("shot.png"), b"\x89PNG\r\n\x1a\nrest").unwrap();
+    let provider = Arc::new(ScriptedProvider::new([
+        ScriptedProvider::tool_reply("c1", "read_image", json!({"path": "shot.png"})),
+        ScriptedProvider::text_reply("看到了"),
+    ]));
+    let agent = Agent::new(
+        provider.clone(),
+        builtin_plugins(),
+        Arc::new(AutoApprove),
+        ToolContext::new(h.dir.path().to_owned()),
+        AgentConfig::default(),
+    );
+    let (tx, _rx) = mpsc::unbounded_channel();
+    agent.run_turn(&mut h.session, "看图".into(), &tx, &CancellationToken::new()).await.unwrap();
+
+    assert!(matches!(&tool_results(&h.session)[..], [(false, _)]));
+    let images = h
+        .session
+        .events()
+        .iter()
+        .find_map(|event| match &event.body {
+            EventBody::Ext { kind, data } if kind == dshr_core::MEDIA_IMAGES => Some(data.clone()),
+            _ => None,
+        })
+        .expect("没有 media/images 事件");
+    assert_eq!(images["call_id"], "c1");
+    // 第二次请求里，工具结果后面跟着这张图。
+    let second = &provider.requests()[1];
+    assert!(second.messages.iter().flat_map(|message| &message.content).any(|block| matches!(
+        block,
+        ContentBlock::Image { source } if source.media_type == "image/png"
+    )));
+}
+
+#[tokio::test]
 async fn plan_preset_blocks_writes_in_any_permission_mode() {
     let mut h = Harness::new();
     let provider = Arc::new(ScriptedProvider::new([
@@ -533,7 +570,7 @@ async fn read_only_turns_only_offer_read_tools() {
         assert!(!request.system.as_deref().unwrap().contains("Permission mode"));
         let note = request_text(request);
         if index < 2 {
-            assert_eq!(names, ["delegate", "glob", "grep", "list_dir", "read_file", "update_plan"]);
+            assert_eq!(names, ["delegate", "glob", "grep", "list_dir", "read_file", "read_image", "update_plan"]);
             assert!(note.contains("- Permission mode: read-only"), "{note}");
         } else {
             assert!(names.contains(&"write_file") && names.contains(&"run_shell"));

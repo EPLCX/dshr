@@ -15,7 +15,7 @@ use dshr_context::{ExtensionPoint, Hook, Options, Snapshot};
 use dshr_llm::ToolSpec;
 use serde_json::Value;
 
-pub use builtin::{ListDir, ReadFile, RunShell, WriteFile};
+pub use builtin::{ListDir, MAX_IMAGE_BYTES, ReadFile, ReadImage, RunShell, WriteFile};
 pub use edit::{EditFile, unified_diff};
 pub use plan::{Plan, PlanStep, StepStatus, UPDATE_PLAN, UpdatePlan};
 pub use plugins::{BuiltinTools, FsPlugin, PlanPlugin, SearchPlugin, ShellPlugin};
@@ -539,6 +539,8 @@ mod tests {
         assert_eq!(access(&ctx, "read_file", serde_json::json!({"path": "src/a.rs"})), Access::Read);
         assert_eq!(access(&ctx, "list_dir", serde_json::json!({})), Access::Read);
         assert_eq!(access(&ctx, "read_file", serde_json::json!({"path": secret})), Access::ReadOutside(PathBuf::from(&secret)));
+        assert_eq!(access(&ctx, "read_image", serde_json::json!({"path": "shot.png"})), Access::Read);
+        assert!(matches!(access(&ctx, "read_image", serde_json::json!({"path": "../shot.png"})), Access::ReadOutside(_)));
         assert!(matches!(access(&ctx, "grep", serde_json::json!({"pattern": "x", "path": ".."})), Access::ReadOutside(_)));
         assert!(matches!(access(&ctx, "glob", serde_json::json!({"pattern": "*", "path": "/"})), Access::ReadOutside(_)));
 
@@ -660,7 +662,7 @@ mod tests {
         plugins.add_group(BuiltinTools).unwrap();
         let registry = ToolRegistry::from_snapshot(&plugins.snapshot());
         let names: Vec<_> = registry.specs().into_iter().map(|spec| spec.name).collect();
-        assert_eq!(names, ["edit_file", "glob", "grep", "list_dir", "read_file", "run_shell", "update_plan", "write_file"]);
+        assert_eq!(names, ["edit_file", "glob", "grep", "list_dir", "read_file", "read_image", "run_shell", "update_plan", "write_file"]);
         let access = |name: &str, input: Value| registry.get(name).unwrap().access(&input, &ctx);
         assert_eq!(access("read_file", serde_json::json!({"path": "a"})), Access::Read);
         assert_eq!(access("grep", serde_json::json!({"pattern": "x"})), Access::Read);
@@ -668,6 +670,6 @@ mod tests {
         assert_eq!(access("run_shell", serde_json::json!({"command": "ls"})), Access::Execute);
 
         let read_only: Vec<_> = registry.read_only_specs(&ctx).into_iter().map(|spec| spec.name).collect();
-        assert_eq!(read_only, ["glob", "grep", "list_dir", "read_file", "update_plan"]);
+        assert_eq!(read_only, ["glob", "grep", "list_dir", "read_file", "read_image", "update_plan"]);
     }
 }
