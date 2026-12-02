@@ -197,11 +197,16 @@ cargo build --release -p dshr-desktop
 
 ## 提交前
 
-PR 描述里的检查清单要全部勾选：不涉及的条目也勾上并注明“（不涉及）”，否则 GitHub 会把 PR 标成任务未完成（见 [协作规范 §3.3](contributing.md#33-描述)）。
-
 - [ ] `cargo test` 通过；改了界面的话 `cargo test -p dshr-ui` 也通过；
 - [ ] `cargo clippy --workspace` 没有新警告；
 - [ ] 改了依赖：重新生成 `THIRD_PARTY_NOTICES.md`；
 - [ ] 改了界面：按设计规范的检查清单过一遍，新文案有十种语言；
 - [ ] 改了行为、配置项、命令或插件 API：同步更新 `docs/` 下对应的文档；
 - [ ] 有破坏性更改：按 [协作规范 §4](contributing.md#4-版本号) 判断版本号，PR 加 `breaking` 标签。
+
+上面这份清单（以及 [设计规范 §6](design.md#6-检查清单)、`.github/pull_request_template.md` 里的清单）是固定的模板，按同一份条目填写，方便评审逐条对照：
+
+- 条目**不删除**，保持模板原样，并且全部勾选：不涉及的条目也勾上 `[x]`，行末写「（不涉及）」，例如
+  `- [x] 改了依赖：已重新生成 THIRD_PARTY_NOTICES.md（不涉及）`。否则 GitHub 会把未勾选的条目当作任务未完成。
+- 涉及了但没做的不得写「不涉及」，要在 PR 描述里说明原因（为什么这次不做）。
+- 无条件项（`cargo test`、`cargo clippy`、`cargo fmt` 这类每次提交都要过的）必须实际通过后才勾选，不适用「不涉及」。

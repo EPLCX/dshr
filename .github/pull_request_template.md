@@ -1,4 +1,4 @@
-<!-- 标题：用中文说明这个 PR 带来的结果，不加句号。规范见 docs/contributing.md -->
+<!-- 标题：<type>(<scope>): <subject>，如 fix(shell): 修复引号被破坏；subject 用中文说明结果，不加句号。规范见 docs/contributing.md §3.2 -->
 
 ## 变更内容
 
@@ -26,7 +26,7 @@
 
 ## 检查清单
 
-<!-- 全部勾选：不涉及的条目也勾上，并在其后注明“（不涉及）”，否则 GitHub 会把 PR 标成任务未完成。 -->
+<!-- 全部勾选：不涉及的条目也勾上 [x]，并在行末注明“（不涉及）”，否则 GitHub 会把 PR 标成任务未完成。涉及但没做的不得写“不涉及”，在这里说明原因。 -->
 
 - [ ] `cargo test` 通过；改了界面时 `cargo test -p dshr-ui` 也通过
 - [ ] `cargo clippy --workspace --all-targets -- -D warnings` 没有警告，`cargo fmt --all --check` 通过

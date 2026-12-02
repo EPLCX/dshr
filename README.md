@@ -17,7 +17,7 @@
 | 方面 | 内容 |
 |---|---|
 | Agent | 多步工具调用；只读调用并行执行；请求失败自动重试；回复被截断时自动续写；上下文快满时自动压缩；第一轮结束后自动起标题 |
-| 内置工具 | `read_file`、`write_file`、`edit_file`、`list_dir`、`grep`、`glob`、`run_shell`、`update_plan`（计划面板）、`delegate`（子代理） |
+| 内置工具 | `read_file`、`read_image`（看图）、`write_file`、`edit_file`、`list_dir`、`grep`、`glob`、`run_shell`、`update_plan`（计划面板）、`delegate`（子代理） |
 | 预设 | 标准、规划（只读出方案）、审查（按严重程度列问题）、创造（agent 为你写一个插件） |
 | 权限 | 手动确认、工作区内修改（默认）、自动审查（由模型判断风险）、完全访问；“工作区内修改”模式下，macOS 上的命令在 Seatbelt 沙箱里运行 |
 | 对话 | 附件（文本、图片、粘贴截图）、`@` 提及文件、`/` 命令、运行中排队或“插队”、从任意一轮分叉、导出为 Markdown |

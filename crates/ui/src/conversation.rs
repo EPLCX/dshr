@@ -3701,6 +3701,7 @@ fn tool_shows_live(tool: &ToolRow) -> bool {
 fn tool_description(name: &str) -> Option<String> {
     let desc = match name {
         "read_file" => t!("tool.desc_read_file"),
+        "read_image" => t!("tool.desc_read_image"),
         "write_file" => t!("tool.desc_write_file"),
         "edit_file" => t!("tool.desc_edit_file"),
         "run_shell" => t!("tool.desc_run_shell"),

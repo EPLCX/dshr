@@ -7,7 +7,7 @@
 macro_rules! tool_guidelines {
     () => {
         r#"# Using the tools
-- Read and search with read_file, list_dir, grep and glob; they never need approval. Don't use run_shell just to print, list or search files.
+- Read and search with read_file, read_image (to view images), list_dir, grep and glob; they never need approval. Don't use run_shell just to print, list or search files.
 - Change existing files with edit_file, after reading them. Use write_file for new files or to replace a small file entirely; write a large new file in parts.
 - Use run_shell for builds, tests, git and other programs. Commands run in the workspace directory without a terminal or input, and the user may have to approve each one, so run only the commands you need and combine related ones (e.g. `git status --short && git diff`). Don't start servers or watchers that never exit.
 - When tool calls don't depend on each other (reading several files, several searches), make them together in one reply instead of one per step.
@@ -85,7 +85,7 @@ const PROMPT_V0_2: &str = concat!(
 
 "#,
     r#"# Using the tools
-- Read and search with read_file, list_dir, grep and glob; they never need approval. Don't use run_shell just to print, list or search files.
+- Read and search with read_file, read_image (to view images), list_dir, grep and glob; they never need approval. Don't use run_shell just to print, list or search files.
 - Change existing files with edit_file, after reading them. Use write_file for new files or to replace a small file entirely; write a large new file in parts.
 - Use run_shell for builds, tests, git and other programs. Commands run in the workspace directory without a terminal or input, and the user may have to approve each one, so run only the commands you need and combine related ones (e.g. `git status --short && git diff`). Don't start servers or watchers that never exit.
 - When tool calls don't depend on each other (reading several files, several searches), make them together in one reply instead of one per step.
@@ -161,7 +161,7 @@ mod tests {
     #[test]
     fn prompts_share_the_tool_and_safety_sections() {
         for prompt in [DEFAULT_SYSTEM_PROMPT, SUBAGENT_PROMPT] {
-            assert!(prompt.contains("# Using the tools\n- Read and search with read_file"));
+            assert!(prompt.contains("# Using the tools\n- Read and search with read_file, read_image"));
             assert!(prompt.contains("# Safety\n"));
             assert!(prompt.ends_with(precedence!()));
             // 段落之间正好空一行。
