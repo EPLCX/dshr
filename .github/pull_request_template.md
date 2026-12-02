@@ -26,7 +26,7 @@
 
 ## 检查清单
 
-<!-- 按模板逐条填写：不涉及的条目保留原文、不勾选，行末写「（不涉及）」；涉及的才勾 [x]，涉及但没做的在这里说明原因。cargo test / clippy / fmt 无条件项必须勾选。 -->
+<!-- 全部勾选：不涉及的条目也勾上 [x]，并在行末注明“（不涉及）”，否则 GitHub 会把 PR 标成任务未完成。涉及但没做的不得写“不涉及”，在这里说明原因。 -->
 
 - [ ] `cargo test` 通过；改了界面时 `cargo test -p dshr-ui` 也通过
 - [ ] `cargo clippy --workspace --all-targets -- -D warnings` 没有警告，`cargo fmt --all --check` 通过
