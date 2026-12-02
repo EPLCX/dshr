@@ -14,7 +14,7 @@ use futures::FutureExt as _;
 use gpui_kit::component::button::Button;
 use gpui_kit::component::input::{IndentInline, InputEvent, OutdentInline, Textarea, TextareaState};
 use gpui_kit::component::message_scroller::{MessageScroller, MessageScrollerState};
-use gpui_kit::component::text::TextView;
+use gpui_kit::component::text::{TextView, TextViewState};
 use gpui_kit::component::{Disableable as _, Icon, IconName, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -313,6 +313,10 @@ pub struct ConversationView {
     pending_reveal: Option<usize>,
     /// “跳到最新消息”按钮。自己画（不用消息列表自带的）：自带的按下之后马上消失，焦点跟着丢了。
     jump_focus: FocusHandle,
+    /// 每条回复正文的 Markdown 状态（按行号）。由视图持有，而不是让 `TextView` 用 keyed state 自己存：
+    /// keyed state 只在元素连续几帧都画着时才保留，回复滚远了就丢，滚回来重新解析。超过 4 KB 的正文在
+    /// 后台解析，解析完之前量出的行高几乎为 0，列表按这个高度往回滚时会把整条回复跳过去。
+    reply_states: HashMap<usize, ReplyState>,
     /// 测试用：`render_row` 被调用的次数（看哪些操作会让消息列表重画）。
     #[cfg(test)]
     rows_rendered: usize,
@@ -426,6 +430,7 @@ impl ConversationView {
             jump_focus: cx.focus_handle(),
             pending_tab: None,
             pending_reveal: None,
+            reply_states: HashMap::new(),
             #[cfg(test)]
             rows_rendered: 0,
             _subscriptions: vec![subscription, observe_input, observe_list, observe_self],
@@ -441,11 +446,19 @@ impl ConversationView {
         let had_status_row = std::mem::replace(&mut self.status_row, status_row);
         let items = rows + usize::from(status_row);
         let dirty = self.transcript.take_dirty();
+        // 内容变了的行：下次渲染时把文本重新交给它的 Markdown 状态比一遍（不只按地址、长度认）。
+        for index in &dirty {
+            if let Some(reply) = self.reply_states.get_mut(index) {
+                reply.text = (0, 0);
+            }
+        }
         self.last_message_row = self.transcript.rows.iter().rposition(is_message);
         // 行没了（换会话、重新载入）就丢掉它们的焦点句柄和位置。
         self.row_focus.retain(|index, _| *index < rows);
         self.message_focus.retain(|index, _| *index < rows);
         self.row_bounds.borrow_mut().retain(|index, _| *index < rows);
+        let transcript = &self.transcript;
+        self.reply_states.retain(|index, _| transcript.rows.get(*index).is_some_and(|row| reply_text(row).is_some()));
         self.list.update(cx, |list, cx| {
             let known = list.item_count();
             // 原来的状态行不算已知的记录行：先去掉它，记录行对齐之后再按需要放回最后。
@@ -458,6 +471,48 @@ impl ConversationView {
                 list.remeasure_items(index..index + 1, cx);
             }
         });
+        // 长回复提前开始解析（在后台），等往回翻到它时已经解析好、量得出真实高度。
+        // 短的在渲染时才建：它们当场解析，第一次排版就是准确高度。
+        let long: Vec<(usize, Arc<str>)> = self
+            .transcript
+            .rows
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| !self.reply_states.contains_key(index))
+            .filter_map(|(index, row)| match row {
+                Row::Assistant { text, .. } if text.len() > EAGER_PARSE_BYTES => Some((index, text.clone())),
+                _ => None,
+            })
+            .collect();
+        for (index, text) in long {
+            self.reply_state(index, &text, cx);
+        }
+    }
+
+    /// 第 `index` 行回复正文的 Markdown 状态，没有就建一个；文本变了就交给它（追加时只解析新增的部分）。
+    fn reply_state(&mut self, index: usize, text: &str, cx: &mut Context<Self>) -> Entity<TextViewState> {
+        let key = text_key(text);
+        if let Some(reply) = self.reply_states.get_mut(&index) {
+            if reply.text != key {
+                reply.text = key;
+                reply.state.update(cx, |state, cx| state.set_text(text, cx));
+            }
+            return reply.state.clone();
+        }
+        let state = cx.new(|cx| TextViewState::markdown(text, cx));
+        let parsed = state.read(cx).rendered_text().source().len();
+        // 解析结果落地时（大段文本在后台解析）重新测量这一行：列表缓存了行高，不重测就一直按旧高度算。
+        // 只看解析出的原文长度变没变，悬停、选中之类的通知不重测。
+        let observe = cx.observe(&state, move |this, state, cx| {
+            let parsed = state.read(cx).rendered_text().source().len();
+            let Some(reply) = this.reply_states.get_mut(&index).filter(|reply| reply.parsed != parsed) else {
+                return;
+            };
+            reply.parsed = parsed;
+            this.list.update(cx, |list, cx| list.remeasure_items(index..index + 1, cx));
+        });
+        self.reply_states.insert(index, ReplyState { state: state.clone(), text: key, parsed, _observe: observe });
+        state
     }
 
     /// 回到最新内容并继续跟随（发送消息、出现审批请求、打开会话时）。
@@ -699,6 +754,7 @@ impl ConversationView {
         self.error = self.error_after_open.take().filter(|(session, _)| *session == id).map(|(_, error)| error);
         self.message_focus.clear();
         self.current_message = None;
+        self.reply_states.clear();
         let rows = self.transcript.rows.len();
         self.list.update(cx, |list, cx| {
             list.reset(rows, cx);
@@ -3193,6 +3249,13 @@ impl ConversationView {
         {
             self.rows_rendered += 1;
         }
+        // 回复正文的 Markdown 状态由视图持有（见 `reply_states`），先取好，`render_reply` 里直接用。
+        if let Some(text) = self.transcript.rows.get(index).and_then(reply_text).filter(|text| !text.is_empty())
+            && self.reply_states.get(&index).is_none_or(|reply| reply.text != text_key(text))
+        {
+            let text = text.to_owned();
+            self.reply_state(index, &text, cx);
+        }
         // 列表的行数在 `sync_rows` 里与记录对齐；运行期间多出来的最后一行是状态行，其余万一不一致的画成空的。
         let Some(row) = self.transcript.rows.get(index) else {
             if index == self.transcript.rows.len() && self.is_running() {
@@ -3390,7 +3453,10 @@ impl ConversationView {
                 .role(Role::Label)
                 .aria_value(plain)
                 .text_content()
-                .child(TextView::markdown(("assistant", index), text))
+                .child(match self.reply_states.get(&index) {
+                    Some(reply) => TextView::new(&reply.state),
+                    None => TextView::markdown(("assistant", index), text),
+                })
                 .into_any_element(),
             _ => div().into_any_element(),
         }
@@ -3913,6 +3979,34 @@ fn file_label(path: &str) -> String {
 /// 新会话的权限模式、预设：设置里“新会话默认设置”选的，没选（或认不出）时用内置默认值。
 pub(crate) fn default_permission(config: &dshr_config::Config) -> PermissionMode {
     config.model.permission.as_deref().and_then(PermissionMode::from_id).unwrap_or_default()
+}
+
+/// 超过这么长的回复在 `sync_rows` 里就开始解析。与组件库同步解析的上限（gpui-base 的
+/// `MAX_SYNC_FULL_REPLACE_BYTES`）一致：更长的在后台解析，解析完之前量不出真实高度。
+const EAGER_PARSE_BYTES: usize = 4 * 1024;
+
+/// 一条回复正文的 Markdown 状态，见 [`ConversationView::reply_state`]。
+struct ReplyState {
+    state: Entity<TextViewState>,
+    /// 上次交给它的文本（地址、长度）：同一段文本每帧都会交一次，认出来就不再比较内容。
+    text: (usize, usize),
+    /// 已经解析好的原文长度：变了说明解析结果落地，这一行要重新测量。
+    parsed: usize,
+    _observe: Subscription,
+}
+
+/// 认出“还是上次那段文本”用的键：地址和长度。
+fn text_key(text: &str) -> (usize, usize) {
+    (text.as_ptr() as usize, text.len())
+}
+
+/// 回复正文（定稿的或正在输出的）；不是回复的行为 `None`。
+fn reply_text(row: &Row) -> Option<&str> {
+    match row {
+        Row::Assistant { text, .. } => Some(text),
+        Row::Streaming { text, .. } => Some(text),
+        _ => None,
+    }
 }
 
 pub(crate) fn default_preset(config: &dshr_config::Config) -> Preset {
@@ -4662,6 +4756,63 @@ mod menu_tests {
             row.top() < viewport.bottom() - px(crate::design::size::LIST_ITEM) && row.bottom() > viewport.top(),
             "焦点所在的行滚进了视口：{row:?} {viewport:?}"
         );
+    }
+
+    /// 往回翻时一条长回复（Markdown 超过 4 KB，在后台解析）从视口上方进来：
+    /// 列表不能按它还没解析完时量出的高度（几乎为 0）把它整条跳过去。
+    #[gpui::test]
+    fn scrolling_up_past_a_long_reply_does_not_skip_it(cx: &mut TestAppContext) {
+        let fixture = open(cx, 1);
+        let view = fixture.view.clone();
+        let long: Vec<String> = (0..200).map(|line| format!("很长的一条回复，第 {line} 段。")).collect();
+        let long: Arc<str> = long.join("\n\n").into();
+        assert!(long.len() > 4 * 1024, "要超过同步解析的上限：{}", long.len());
+        step(cx, fixture.window, |_, cx| {
+            view.update(cx, |view, cx| {
+                for index in 0..10 {
+                    view.transcript.notice(format!("前面第 {index} 行"));
+                }
+                view.transcript.rows.push(crate::transcript::Row::Assistant { text: long.clone(), plain: Default::default() });
+                for index in 0..40 {
+                    view.transcript.notice(format!("后面第 {index} 行"));
+                }
+                view.sync_rows(cx);
+                view.scroll_to_latest(cx);
+                cx.notify();
+            })
+        });
+        draw(cx, fixture.window);
+        let long_index = 10;
+        let top = |cx: &mut TestAppContext| cx.update(|cx| fixture.view.read(cx).list.read(cx).logical_scroll_top().item_ix);
+        assert!(top(cx) > long_index + 20, "从底部开始，长回复不在视口附近");
+        let logical_top = |cx: &mut TestAppContext| cx.update(|cx| fixture.view.read(cx).list.read(cx).logical_scroll_top());
+        for _ in 0..200 {
+            let before = logical_top(cx).item_ix;
+            cx.update_window(fixture.window, |_, window, cx| {
+                window.dispatch_event(
+                    gpui_kit::PlatformInput::Scroll(gpui_kit::ScrollEvent {
+                        position: point(px(500.), px(300.)),
+                        delta: gpui_kit::ScrollDelta::Pixels(point(px(0.), px(20.))),
+                        ..Default::default()
+                    }),
+                    cx,
+                );
+            })
+            .unwrap();
+            draw(cx, fixture.window);
+            draw(cx, fixture.window);
+            let after = logical_top(cx);
+            assert!(after.item_ix <= before && before - after.item_ix <= 1, "一次滚 20px 跳过了整行：{before} → {after:?}");
+            if after.item_ix == long_index {
+                // 刚从它的底边滚进来：视口顶边应当在它靠下的地方，而不是按“几乎没有高度”算到了它的顶上。
+                let height = read(cx, &fixture, |view| view.row_bounds.borrow().get(&long_index).map(|bounds| bounds.size.height));
+                let height = height.expect("长回复画出来了");
+                assert!(height > px(2000.), "长回复解析完，有实际高度：{height:?}");
+                assert!(after.offset_in_item > height - px(1000.), "从长回复的底部滚进来，不是跳到它的顶上：{after:?}，行高 {height:?}");
+                return;
+            }
+        }
+        panic!("没有滚到长回复：{:?}", logical_top(cx));
     }
 
     #[gpui::test]
