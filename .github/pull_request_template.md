@@ -26,6 +26,8 @@
 
 ## 检查清单
 
+<!-- 全部勾选：不涉及的条目也勾上，并在其后注明“（不涉及）”，否则 GitHub 会把 PR 标成任务未完成。 -->
+
 - [ ] `cargo test` 通过；改了界面时 `cargo test -p dshr-ui` 也通过
 - [ ] `cargo clippy --workspace --all-targets -- -D warnings` 没有警告，`cargo fmt --all --check` 通过
 - [ ] 改了依赖：已重新生成 `THIRD_PARTY_NOTICES.md`

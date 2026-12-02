@@ -197,6 +197,8 @@ cargo build --release -p dshr-desktop
 
 ## 提交前
 
+PR 描述里的检查清单要全部勾选：不涉及的条目也勾上并注明“（不涉及）”，否则 GitHub 会把 PR 标成任务未完成（见 [协作规范 §3.3](contributing.md#33-描述)）。
+
 - [ ] `cargo test` 通过；改了界面的话 `cargo test -p dshr-ui` 也通过；
 - [ ] `cargo clippy --workspace` 没有新警告；
 - [ ] 改了依赖：重新生成 `THIRD_PARTY_NOTICES.md`；
