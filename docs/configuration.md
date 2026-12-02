@@ -137,7 +137,7 @@ urls = ["https://example.com/dshr-plugins/index.json"]
 
 | id | 功能 | 配置项 |
 |---|---|---|
-| `fs` | 文件工具（`read_file`、`write_file`、`edit_file`、`list_dir`） | — |
+| `fs` | 文件工具（`read_file`、`read_image`、`write_file`、`edit_file`、`list_dir`） | — |
 | `search` | 搜索工具（`grep`、`glob`） | — |
 | `shell` | 命令工具（`run_shell`） | — |
 | `plan` | 计划工具与计划面板（`update_plan`） | — |

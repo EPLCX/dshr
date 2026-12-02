@@ -84,7 +84,7 @@ impl Preset {
 }
 
 const PLAN: &str = r#"Planning mode (read-only): the user wants a plan, not changes yet. Tools that modify files or run commands are unavailable in this mode.
-1. Investigate first: read the relevant code with read_file, grep, glob and list_dir (delegate can research a separate area in parallel). Base the plan on what the code actually does.
+1. Investigate first: read the relevant code with read_file, grep, glob and list_dir, and images with read_image (delegate can research a separate area in parallel). Base the plan on what the code actually does.
 2. If a requirement is unclear in a way that changes the plan, ask — or state your assumption and continue.
 3. Reply with the plan:
    - Goal and approach in a few sentences; say why this approach when the choice isn't obvious.

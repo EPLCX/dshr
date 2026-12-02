@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use dshr_context::{Context, ContextError, Manifest, Plugin, PluginGroup, Scope};
 
-use crate::{EditFile, Glob, Grep, ListDir, ReadFile, RunShell, Tools, UpdatePlan, WriteFile};
+use crate::{EditFile, Glob, Grep, ListDir, ReadFile, ReadImage, RunShell, Tools, UpdatePlan, WriteFile};
 
 /// 读写文件与列目录。
 pub struct FsPlugin;
@@ -16,6 +16,7 @@ impl Plugin for FsPlugin {
 
     fn apply(&self, cx: &mut Scope) -> anyhow::Result<()> {
         cx.contribute::<Tools>(Arc::new(ReadFile));
+        cx.contribute::<Tools>(Arc::new(ReadImage));
         cx.contribute::<Tools>(Arc::new(WriteFile));
         cx.contribute::<Tools>(Arc::new(EditFile));
         cx.contribute::<Tools>(Arc::new(ListDir));

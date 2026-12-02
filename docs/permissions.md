@@ -19,7 +19,7 @@ dshr 会在你的电脑上改文件、跑命令，所以每一次工具调用都
 
 | 访问类型 | 哪些调用 |
 |---|---|
-| 读取 | `read_file`、`list_dir`、`grep`、`glob`、`update_plan`、`delegate`；标了 `readOnly` 或没有任何“写 / 联网 / 执行 / 代办”能力的插件工具 |
+| 读取 | `read_file`、`read_image`、`list_dir`、`grep`、`glob`、`update_plan`、`delegate`；标了 `readOnly` 或没有任何“写 / 联网 / 执行 / 代办”能力的插件工具 |
 | 写入（某个路径） | `write_file`、`edit_file`；只能写工作区的插件工具 |
 | 执行 | `run_shell`；有 `exec:` 能力的插件工具 |
 | 交给外部 | MCP 工具；能联网或能替你做事（发消息、起子代理、改设置、装插件）的插件工具 |
