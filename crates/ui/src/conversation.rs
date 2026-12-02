@@ -36,7 +36,7 @@ use crate::design::{
 };
 use crate::plugin::{ComposerControl, PanelContext, UiRegistry};
 use crate::transcript::{
-    Activity, PluginViewResolver, Row, Thought, ToolRow, ToolStatus, Transcript, TurnFooter, WorkGroup, WorkItem, tail_lines,
+    Activity, PluginViewResolver, Row, Thought, ToolAction, ToolRow, ToolStatus, Transcript, TurnFooter, WorkGroup, WorkItem, tail_lines,
 };
 
 /// 图片附件气泡的图标（完整 Lucide 目录在 `gpui_kit::assets`，组件兼容枚举里没有图片图标）。
@@ -3727,12 +3727,48 @@ impl ConversationView {
             Activity::Waiting => t!("status.waiting").to_string(),
             Activity::Thinking => t!("status.thinking").to_string(),
             Activity::Writing => t!("status.writing").to_string(),
-            Activity::Tool(name) => {
-                let tool = tool_description(name).unwrap_or_else(|| name.to_string());
-                t!("status.tool", tool = tool).to_string()
+            Activity::Tool(action) => self.action_label(action, false),
+            Activity::Done { action, failed: false } => self.action_label(action, true),
+            Activity::Done { action, failed: true } => {
+                let tool = tool_description(&action.name).unwrap_or_else(|| action.name.to_string());
+                t!("status.failed", tool = tool).to_string()
             }
             Activity::Retrying(attempt) => t!("status.retrying", attempt = attempt).to_string(),
         }
+    }
+
+    /// 状态行里说一次工具调用：正在做（`done` 为假）或做完了什么，带上对象——“正在读取 src/main.rs”“已编辑 src/lib.rs”
+    /// “运行了 echo hello”；对象太长或没有时只说做了什么（“运行了命令”）。插件、MCP 的工具说工具名。
+    fn action_label(&self, action: &ToolAction, done: bool) -> String {
+        let name = &*action.name;
+        if !STATUS_TOOLS.contains(&name) {
+            let tool = tool_description(name).unwrap_or_else(|| name.to_owned());
+            return if done { t!("status.done_other", tool = tool) } else { t!("status.tool", tool = tool) }.to_string();
+        }
+        let phase = if done { "done" } else { "running" };
+        match &action.target {
+            Some(target) => {
+                let target = self.display_target(name, target);
+                let key = format!("status.{name}.{phase}");
+                t!(key.as_str(), target = target).to_string()
+            }
+            None => {
+                let key = format!("status.{name}.{phase}_bare");
+                t!(key.as_str()).to_string()
+            }
+        }
+    }
+
+    /// 路径在工作区里时去掉工作区前缀（模型常给绝对路径），其余原样。
+    fn display_target(&self, name: &str, target: &str) -> String {
+        let is_path = matches!(name, "read_file" | "read_image" | "write_file" | "edit_file" | "list_dir");
+        if let Some(workspace) = self.workspace.as_deref().filter(|_| is_path)
+            && let Ok(relative) = std::path::Path::new(target).strip_prefix(workspace)
+            && !relative.as_os_str().is_empty()
+        {
+            return relative.display().to_string();
+        }
+        target.to_owned()
     }
 
     /// 一段连续的思考与工具调用：收起时是一行摘要（“思考过程 · 3 次工具调用”），点开后逐项列出。
@@ -4072,6 +4108,9 @@ const BRIEF_CHARS: usize = 80;
 fn tool_shows_live(tool: &ToolRow) -> bool {
     tool.status == ToolStatus::Running && !tool.live.is_empty()
 }
+
+/// 状态行里有专门说法（`status.<工具>.*`）的内置工具。
+const STATUS_TOOLS: [&str; 9] = ["read_file", "read_image", "write_file", "edit_file", "run_shell", "list_dir", "glob", "grep", "delegate"];
 
 /// 内置工具的一句话说明（跟随界面语言）；别的工具（插件、MCP）没有说明，显示原名。
 fn tool_description(name: &str) -> Option<String> {
@@ -5286,8 +5325,8 @@ mod menu_tests {
         });
         draw(cx, fixture.window);
         assert_eq!(counts(cx), (2, 3));
-        let tool = super::tool_description("read_file").unwrap();
-        assert_eq!(cx.update(|cx| view.read(cx).status_label()), rust_i18n::t!("status.tool", tool = tool).to_string());
+        // 参数里没有路径：只说在做什么。
+        assert_eq!(cx.update(|cx| view.read(cx).status_label()), rust_i18n::t!("status.read_file.running_bare").to_string());
 
         step(cx, fixture.window, |_, cx| {
             view.update(cx, |view, cx| {
@@ -5510,8 +5549,7 @@ mod menu_tests {
         assert_ne!(announced(cx), rust_i18n::t!("status.thinking").to_string(), "还没稳定，不播报");
         cx.executor().advance_clock(super::STATUS_ANNOUNCE_DELAY * 2);
         cx.run_until_parked();
-        let tool = super::tool_description("read_file").unwrap();
-        assert_eq!(announced(cx), rust_i18n::t!("status.tool", tool = tool).to_string());
+        assert_eq!(announced(cx), rust_i18n::t!("status.read_file.running_bare").to_string());
         // 一轮结束：还没到时间的播报作废。
         apply(cx, LiveEvent::Chunk(Chunk::Thinking("再想".into())));
         step(cx, fixture.window, |_, cx| {
@@ -5523,6 +5561,98 @@ mod menu_tests {
         cx.executor().advance_clock(super::STATUS_ANNOUNCE_DELAY * 2);
         cx.run_until_parked();
         assert_ne!(announced(cx), rust_i18n::t!("status.thinking").to_string());
+    }
+
+    /// 状态行说正在做什么、做完了什么，带上文件路径或命令：“正在读取 src/main.rs” → “已读取 src/main.rs”，
+    /// 模型开始下一步时留着，开始思考才换掉；长命令只说“运行了命令”；失败的说“执行失败”。
+    #[gpui::test]
+    fn status_line_names_the_file_or_command(cx: &mut TestAppContext) {
+        use dshr_agent::{Chunk, LiveEvent};
+        use dshr_core::{EventBody, SessionEvent};
+        let fixture = open(cx, 1);
+        let view = fixture.view.clone();
+        let workspace = cx.update(|cx| view.read(cx).workspace.clone()).unwrap();
+        let apply = |cx: &mut TestAppContext, event: LiveEvent| {
+            step(cx, fixture.window, |_, cx| {
+                view.update(cx, |view, cx| {
+                    view.transcript.apply(&event);
+                    view.sync_rows(cx);
+                })
+            });
+        };
+        let durable = |body| LiveEvent::Durable(Arc::new(SessionEvent { seq: 0, time: 0, body }));
+        let call = |id: &str, name: &str, input: serde_json::Value| {
+            durable(EventBody::ToolCall { call_id: id.into(), name: name.into(), input: input.into() })
+        };
+        let result = |id: &str, is_error: bool| durable(EventBody::ToolResult { call_id: id.into(), output: "ok".into(), is_error });
+        let label = |cx: &mut TestAppContext| cx.update(|cx| view.read(cx).status_label());
+        step(cx, fixture.window, |_, cx| {
+            view.update(cx, |view, cx| {
+                view.session_id = Some("test".into());
+                view.cancel = Some(tokio_util::sync::CancellationToken::new());
+                view.sync_rows(cx);
+            })
+        });
+        let t = |key: &str, target: &str| rust_i18n::t!(key, target = target).to_string();
+
+        // 工作区里的绝对路径显示成相对路径。
+        let path = workspace.join("src").join("main.rs");
+        let relative = std::path::Path::new("src").join("main.rs").display().to_string();
+        apply(cx, call("a", "read_file", serde_json::json!({ "path": path.display().to_string() })));
+        assert_eq!(label(cx), t("status.read_file.running", &relative));
+        apply(cx, result("a", false));
+        assert_eq!(label(cx), t("status.read_file.done", &relative));
+        // 模型开始下一步：还是“已读取”，开始思考才换掉。
+        apply(cx, durable(EventBody::StepStart { turn: 1, step: 2 }));
+        assert_eq!(label(cx), t("status.read_file.done", &relative));
+        apply(cx, LiveEvent::Chunk(Chunk::Thinking("嗯".into())));
+        assert_eq!(label(cx), rust_i18n::t!("status.thinking").to_string());
+
+        apply(cx, call("b", "edit_file", serde_json::json!({ "path": "src/lib.rs", "old_string": "a", "new_string": "b" })));
+        apply(cx, result("b", false));
+        assert_eq!(label(cx), t("status.edit_file.done", "src/lib.rs"));
+
+        // 短命令原样显示，长命令和多行脚本只说“运行了命令”。
+        apply(cx, call("c", "run_shell", serde_json::json!({ "command": "echo hello" })));
+        assert_eq!(label(cx), t("status.run_shell.running", "echo hello"));
+        apply(cx, result("c", false));
+        assert_eq!(label(cx), t("status.run_shell.done", "echo hello"));
+        let long = "cargo test --workspace --locked -- --nocapture --test-threads 1";
+        assert!(long.chars().count() > crate::transcript::STATUS_COMMAND_CHARS);
+        for (id, command) in [("d", long), ("e", "cd src\nls")] {
+            apply(cx, call(id, "run_shell", serde_json::json!({ "command": command })));
+            assert_eq!(label(cx), rust_i18n::t!("status.run_shell.running_bare").to_string());
+            apply(cx, result(id, false));
+            assert_eq!(label(cx), rust_i18n::t!("status.run_shell.done_bare").to_string());
+        }
+
+        // 失败的调用、插件的工具。
+        apply(cx, call("f", "grep", serde_json::json!({ "pattern": "TODO" })));
+        assert_eq!(label(cx), t("status.grep.running", "TODO"));
+        apply(cx, result("f", true));
+        let grep = super::tool_description("grep").unwrap();
+        assert_eq!(label(cx), rust_i18n::t!("status.failed", tool = grep).to_string());
+        apply(cx, call("g", "my_plugin_tool", serde_json::json!({})));
+        assert_eq!(label(cx), rust_i18n::t!("status.tool", tool = "my_plugin_tool").to_string());
+        apply(cx, result("g", false));
+        assert_eq!(label(cx), rust_i18n::t!("status.done_other", tool = "my_plugin_tool").to_string());
+    }
+
+    /// 每个有专门说法的工具、每种语言都有四句文案（缺了 `t!` 会原样返回键名）。
+    #[test]
+    fn every_status_phrase_is_translated() {
+        for locale in rust_i18n::available_locales!() {
+            for tool in super::STATUS_TOOLS {
+                for phase in ["running", "done", "running_bare", "done_bare"] {
+                    let key = format!("status.{tool}.{phase}");
+                    let text = rust_i18n::t!(key.as_str(), locale = locale, target = "@@target@@").to_string();
+                    assert!(!text.contains("status."), "{locale} 缺少 {key}");
+                    if !phase.ends_with("bare") && tool != "delegate" {
+                        assert!(text.contains("@@target@@"), "{locale} 的 {key} 没有 %{{target}}");
+                    }
+                }
+            }
+        }
     }
 
     #[gpui::test]
