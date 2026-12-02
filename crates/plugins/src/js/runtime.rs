@@ -712,16 +712,22 @@ fn run_job<'js>(
     // 这次调用可能还留着没跑完的微任务（比如没 await 的 Promise）：限时跑完，不留给下一次调用。
     // 没完成的慢操作和定时器作废。
     state.arm(DRAIN_TIMEOUT, None);
-    while ctx.execute_pending_job() {}
+    drain_all(ctx);
     let _ = entries.reset.call::<_, ()>(());
     state.disarm();
     state.end_call();
     result
 }
 
+/// 跑完微任务队列。某个任务抛异常时 `drain_jobs` 会停下，这里忽略异常继续跑剩下的
+/// （异常由 Promise 的拒绝回调处理；rquickjs 只在有界队列里保留它，不会无限增长）。
+fn drain_all(ctx: &Ctx<'_>) {
+    while ctx.drain_jobs().is_err() {}
+}
+
 /// 事件循环：直到 `promise` 落定。
 fn drive<'js>(ctx: &Ctx<'js>, state: &State, entries: &Entries<'js>, promise: &Promise<'js>) -> rquickjs::Result<Option<String>> {
-    let run_jobs = || while ctx.execute_pending_job() {};
+    let run_jobs = || drain_all(ctx);
     loop {
         run_jobs();
         if let Some(result) = promise.result() {
