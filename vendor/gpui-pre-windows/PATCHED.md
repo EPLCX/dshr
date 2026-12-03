@@ -58,6 +58,21 @@ Windows 11 的 DWM 在单独的一层上画边框，四边都有，不受影响�
 
 上游合并 #63821 后（以合并后的版本为准），升级 gpui-pre 时删掉这一节对应的改动。
 
+### 系统字体集合在后台线程加载
+
+`src/direct_write.rs`：冷启动时 `GetSystemFontCollection`（枚举系统字体）约 80ms，原本在
+`DirectWriteTextSystem::new` 里同步调用，占了 `WindowsPlatform::new` 的大半时间，而系统字体集合要到第一次选字体
+（工作区视图构建 / 首帧）才用到。
+
+- `new` 里起一个 `dwrite-system-fonts` 线程加载（共享工厂，可跨线程），状态存为 `SystemFonts::Pending`。
+  起线程失败时退回同步加载。
+- `DirectWriteState::system_fonts` 在第一次需要时 join（`select_and_cache_font`、`all_font_names`）；
+  后台加载失败或线程 panic 时记日志，并在当前线程再加载一次。这期间 DirectX 设备初始化、建窗口等照常进行，
+  通常到首帧时后台线程已经完成。
+- `PlatformTextSystem::all_font_names` 因此改拿写锁。
+
+升级 gpui-pre 时，如果上游的 `DirectWriteTextSystem::new` 仍同步调用 `GetSystemFontCollection`，照此重新打补丁。
+
 ## 升级 gpui-pre 时
 
 先看上游 `DirectXRenderer::resize` 是否已经解绑并 Flush；已经修复就删掉 `vendor/gpui-pre-windows`

@@ -19,7 +19,7 @@ default-members = [
 ]
 
 [workspace.package]
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/EPLCX/dshr"
@@ -41,23 +41,23 @@ dshr-sandbox = { path = "crates/sandbox" }
 dshr-skills = { path = "crates/skills" }
 dshr-ui = { path = "crates/ui" }
 
-anyhow = "1.0.104"
+anyhow = "1.0.105"
 arc-swap = "1.9.5"
 async-trait = "0.1.92"
-clap = { version = "4.6.7", features = ["derive"] }
+clap = { version = "4.6.10", features = ["derive"] }
 dirs = "7.0.0"
 eventsource-stream = "0.2.3"
 futures = "0.3.34"
-globset = "0.4.21"
+globset = "0.4.22"
 grep-regex = "0.1.14"
 grep-searcher = "0.1.17"
 gpui-kit = "0.9.1"
-ignore = "0.4.34"
+ignore = "0.4.35"
 similar = "3.2.1"
 keyring = "4.2.0"
 rust-i18n = "4.2.4"
 schemars = "1.2.3"
-rquickjs = { version = "0.14.0", default-features = false, features = ["std", "loader"] }
+rquickjs = { version = "0.15.0", default-features = false, features = ["std", "loader"] }
 reqwest = { version = "0.13.5", features = ["json", "stream"] }
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1.0.154"
@@ -65,15 +65,15 @@ tempfile = "3.27.0"
 thiserror = "2.0.21"
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "sync", "time", "process", "fs", "io-util", "io-std", "signal"] }
 tokio-util = "0.7"
-toml = "0.9"
+toml = "1"
 tracing = "0.1"
 # 只用 rustls 的 aws-lc-rs 后端（和 reqwest 一致）：`ureq` 的 `rustls` feature 会再打开 `ring`，两个后端同时在时
 # rustls 选不出进程级的 CryptoProvider，tokio-tungstenite 连 `wss://` 会 panic。见 `dshr_config::tls`。
 ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
-uuid = { version = "1.29.2", features = ["v4"] }
-zstd = "0.14.4"
+uuid = { version = "1.29.3", features = ["v4"] }
+zstd = "0.14.5"
 
 [profile.release]
 lto = "thin"
