@@ -604,21 +604,21 @@
     }),
 
     // 宿主自己的数据（dshr:config:*、dshr:skills、dshr:sessions:*、dshr:mcp）。
+    // 按宿主的方法表（`dshr.rs` 的 METHODS）生成：`config.get` → host.dshr.config.get。
     dshr: (() => {
       const call = (method) => async (...args) => JSON.parse(native.dshr(method, JSON.stringify(args)));
-      return Object.freeze({
-        config: Object.freeze({ get: call("config.get"), patch: call("config.patch") }),
-        skills: Object.freeze({ list: call("skills.list"), read: call("skills.read"), write: call("skills.write"), remove: call("skills.remove") }),
-        sessions: Object.freeze({
-          list: call("sessions.list"),
-          read: call("sessions.read"),
-          rename: call("sessions.rename"),
-          remove: call("sessions.remove"),
-          fork: call("sessions.fork"),
-          import: call("sessions.import"),
-        }),
-        mcp: Object.freeze({ list: call("mcp.list"), add: call("mcp.add"), remove: call("mcp.remove"), setEnabled: call("mcp.setEnabled") }),
-      });
+      const root = {};
+      for (const method of JSON.parse(native.dshrMethods())) {
+        const parts = method.split(".");
+        let node = root;
+        for (const part of parts.slice(0, -1)) node = node[part] ?? (node[part] = {});
+        node[parts[parts.length - 1]] = call(method);
+      }
+      const freeze = (node) => {
+        for (const value of Object.values(node)) if (typeof value === "object") freeze(value);
+        return Object.freeze(node);
+      };
+      return freeze(root);
     })(),
 
     // 插件管理（plugins:install）：安装每次都要用户确认，装好的插件能力仍要另外允许。

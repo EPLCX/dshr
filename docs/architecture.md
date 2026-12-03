@@ -197,6 +197,12 @@ pub trait Tool: Send + Sync {
   登记成工具、钩子、扩展点条目。宿主调用通过消息排队，同一插件一次只执行一个调用。
 - **`host` 原生函数**（`js/host.rs` 等）：每个调用带一份 `Permits`（能不能写、联网、启动程序、调模型、代办），由“清单能力 × 调用场合”算出，脚本无法绕过。
   慢操作（`fetch`、`exec`、`llm`）交给 IO 运行时，完成后经 `settle` 交回脚本，不占插件线程。
+- **`host.dshr` 方法表**（`js/dshr.rs` 的 `METHODS`）：读写宿主数据的方法按名字登记，每项写明方法名（`组.名字`）、需要的能力、
+  是否改数据、是否改了设置文件，以及处理函数。`prelude.js` 按这张表生成 `host.dshr.<组>.<名字>`；能力检查、代办检查、日志、
+  通知主程序重新读设置由 `Dshr::call` 统一做。**新增一个宿主 API 只要在表里加一项**，不用碰 `host.rs` 和 `prelude.js`。
+  用到的能力必须是 `manifest.rs` 里 `flags!` 登记过的；真要新能力时，在那里加一行、给 `Capabilities` 加字段，
+  并在 `ui/src/permissions.rs` 写上说明和风险等级（新能力要让用户看得懂，这一步不省）。单元测试会检查表里的能力都认识、
+  改数据的方法会让插件按“替用户做事”把关。
 - **授权**（`grants.rs`）、**清单**（`manifest.rs`）、**插件包**（`bundle.rs`）、**安装**（`install.rs`）、**打包签名**（`pack.rs`）、**索引**（`index.rs`）、
   **来源与回滚**（`sources.rs`）、**链接**（`links.rs`）、**密钥**（`secrets.rs`）。
 - **`CreatorPlugin`**：创造模式的六个工具、写法指南（`js/creator.md` 编进程序，作为系统提示词追加）、编进程序的插件文档（`plugin_docs` 检索 `docs/` 里的相关文件），以及让 agent 不跑偏的把关和调查次数上限。
