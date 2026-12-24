@@ -1816,6 +1816,7 @@ pub(crate) fn install<'js>(ctx: &Ctx<'js>, state: &Rc<State>) -> rquickjs::Resul
     native!("composerSet", |host, text: String| host.composer_set(&text));
     native!("composerGet", |host| host.composer_get());
     native!("dshr", |host, method: String, args: String| host.dshr(&method, &args));
+    native!("dshrMethods", |_host| plain super::dshr::method_names());
     native!("plugins", |host, method: String, args: String| host.plugins_call(&method, &args));
     native!("toolsSet", |host, specs: String| host.tools_set(&specs));
     native!("pluginsApi", |host, id: String, method: String, args: String| host.plugins_api(&id, &method, &args).map(|op| op as f64));

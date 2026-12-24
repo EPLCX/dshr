@@ -79,32 +79,50 @@ pub struct Capabilities {
 /// 不带参数的能力：清单里的写法 → 对应的字段。顺序就是 [`Capabilities::names`] 的顺序。
 type FlagField = fn(&mut Capabilities) -> &mut bool;
 
-const FLAGS: &[(&str, FlagField)] = &[
-    ("llm", |c| &mut c.llm),
-    ("session:read", |c| &mut c.session_read),
-    ("session:control", |c| &mut c.session_control),
-    ("agent:run", |c| &mut c.agent_run),
-    ("hooks:gate", |c| &mut c.hooks_gate),
-    ("hooks:review", |c| &mut c.hooks_review),
-    ("hooks:tool-output", |c| &mut c.hooks_tool_output),
-    ("hooks:write", |c| &mut c.hooks_write),
-    ("context:compact", |c| &mut c.context_compact),
-    ("context:rewrite", |c| &mut c.context_rewrite),
-    ("provider", |c| &mut c.provider),
-    ("oauth", |c| &mut c.oauth),
-    ("model:route", |c| &mut c.model_route),
-    ("notify", |c| &mut c.notify),
-    ("background", |c| &mut c.background),
-    ("dshr:config:read", |c| &mut c.config_read),
-    ("dshr:config:write", |c| &mut c.config_write),
-    ("dshr:skills", |c| &mut c.skills),
-    ("dshr:sessions:read", |c| &mut c.sessions_read),
-    ("dshr:sessions:write", |c| &mut c.sessions_write),
-    ("dshr:mcp", |c| &mut c.mcp),
-    ("plugins:install", |c| &mut c.plugins_install),
-    ("permissions:mode", |c| &mut c.permissions_mode),
-    ("permissions:approve", |c| &mut c.permissions_approve),
-];
+/// 生成 [`FLAGS`] 和 [`Capabilities::flag`]，两者用同一份名单。
+macro_rules! flags {
+    ($($name:literal => $field:ident),* $(,)?) => {
+        const FLAGS: &[(&str, FlagField)] = &[$(($name, |c| &mut c.$field)),*];
+
+        impl Capabilities {
+            /// 不带参数的能力 `name` 声明了没有；不是这种能力时 `None`（`host.dshr` 的方法表按名字查能力）。
+            #[cfg_attr(not(feature = "js"), allow(dead_code))]
+            pub(crate) fn flag(&self, name: &str) -> Option<bool> {
+                match name {
+                    $($name => Some(self.$field),)*
+                    _ => None,
+                }
+            }
+        }
+    };
+}
+
+flags! {
+    "llm" => llm,
+    "session:read" => session_read,
+    "session:control" => session_control,
+    "agent:run" => agent_run,
+    "hooks:gate" => hooks_gate,
+    "hooks:review" => hooks_review,
+    "hooks:tool-output" => hooks_tool_output,
+    "hooks:write" => hooks_write,
+    "context:compact" => context_compact,
+    "context:rewrite" => context_rewrite,
+    "provider" => provider,
+    "oauth" => oauth,
+    "model:route" => model_route,
+    "notify" => notify,
+    "background" => background,
+    "dshr:config:read" => config_read,
+    "dshr:config:write" => config_write,
+    "dshr:skills" => skills,
+    "dshr:sessions:read" => sessions_read,
+    "dshr:sessions:write" => sessions_write,
+    "dshr:mcp" => mcp,
+    "plugins:install" => plugins_install,
+    "permissions:mode" => permissions_mode,
+    "permissions:approve" => permissions_approve,
+}
 
 /// 现在认识的能力，报错时列出来。
 fn known() -> String {

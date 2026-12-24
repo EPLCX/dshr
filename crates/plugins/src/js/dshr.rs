@@ -32,10 +32,6 @@ impl Dshr<'_> {
         Paths { home: self.home.to_owned() }
     }
 
-    fn need(&self, granted: bool, capability: &str) -> Result<(), String> {
-        if granted { Ok(()) } else { Err(format!("this plugin does not declare the `{capability}` capability in plugin.toml")) }
-    }
-
     fn need_act(&self) -> Result<(), String> {
         if self.may_act {
             Ok(())
@@ -45,135 +41,24 @@ impl Dshr<'_> {
     }
 
     /// `method` 是 `config.get` 这样的名字，`args` 是 JSON 数组。返回 JSON 文本。
+    ///
+    /// 方法都在 [`METHODS`] 里登记：能力检查、“替用户做事”的检查、日志和通知主程序重新读设置都在这里统一做，
+    /// 每个方法只写自己的那段逻辑。
     pub fn call(&self, method: &str, args: &str) -> Result<String, String> {
-        let args: Vec<Value> = serde_json::from_str(args).map_err(|error| format!("invalid arguments: {error}"))?;
-        let arg = |index: usize| args.get(index).cloned().unwrap_or(Value::Null);
-        let text = |index: usize| -> Result<String, String> {
-            arg(index).as_str().map(str::to_owned).ok_or_else(|| format!("{method}: argument {} must be a string", index + 1))
-        };
-        let session_id = |index: usize| -> Result<String, String> {
-            let id = text(index)?;
-            if crate::manifest::valid_session_id(&id) { Ok(id) } else { Err(format!("invalid session id {id}")) }
-        };
-        let caps = self.capabilities;
-        let result = match method {
-            "config.get" => {
-                self.need(caps.config_read || caps.config_write, "dshr:config:read")?;
-                serde_json::to_value(self.load_config()?).map_err(|error| error.to_string())?
-            }
-            "config.patch" => {
-                self.need(caps.config_write, "dshr:config:write")?;
-                self.need_act()?;
-                self.patch_config(arg(0))?
-            }
-            "skills.list" => {
-                self.need(caps.skills, "dshr:skills")?;
-                self.list_skills()
-            }
-            "skills.read" => {
-                self.need(caps.skills, "dshr:skills")?;
-                let path = self.skill_file(&text(0)?)?;
-                match std::fs::read_to_string(&path) {
-                    Ok(text) => Value::String(text),
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => Value::Null,
-                    Err(error) => return Err(format!("cannot read the skill: {error}")),
-                }
-            }
-            "skills.write" => {
-                self.need(caps.skills, "dshr:skills")?;
-                self.need_act()?;
-                let (path, content) = (self.skill_file(&text(0)?)?, text(1)?);
-                if content.len() > MAX_SKILL_BYTES {
-                    return Err(format!("the skill is too large (the limit is {MAX_SKILL_BYTES} bytes)"));
-                }
-                if let Some(parent) = path.parent() {
-                    std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
-                }
-                std::fs::write(&path, content).map_err(|error| format!("cannot write the skill: {error}"))?;
-                Value::Null
-            }
-            "skills.remove" => {
-                self.need(caps.skills, "dshr:skills")?;
-                self.need_act()?;
-                let dir = self.skill_file(&text(0)?)?.parent().map(Path::to_owned).unwrap_or_default();
-                match std::fs::remove_dir_all(&dir) {
-                    Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error.to_string()),
-                    _ => Value::Null,
-                }
-            }
-            "sessions.list" => {
-                self.need(caps.sessions_read || caps.sessions_write, "dshr:sessions:read")?;
-                self.list_sessions()
-            }
-            "sessions.read" => {
-                self.need(caps.sessions_read || caps.sessions_write, "dshr:sessions:read")?;
-                let last = arg(1).get("last").and_then(Value::as_u64).map_or(MAX_EVENTS, |last| last as usize).min(MAX_EVENTS);
-                self.read_session(&session_id(0)?, last)?
-            }
-            "sessions.rename" => {
-                self.need_sessions_write()?;
-                dshr_agent::rename_session(&self.paths().sessions_dir(), &session_id(0)?, &text(1)?).map_err(|error| error.to_string())?;
-                Value::Null
-            }
-            "sessions.remove" => {
-                self.need_sessions_write()?;
-                dshr_agent::delete_session(&self.paths().sessions_dir(), &session_id(0)?).map_err(|error| error.to_string())?;
-                Value::Null
-            }
-            "sessions.fork" => {
-                self.need_sessions_write()?;
-                let turn = arg(1).as_u64().ok_or("sessions.fork: the turn must be a number")? as u32;
-                let id = new_session_id();
-                dshr_agent::fork_session(&self.paths().sessions_dir(), &session_id(0)?, turn, &id).map_err(|error| error.to_string())?;
-                Value::String(id)
-            }
-            "sessions.import" => {
-                self.need_sessions_write()?;
-                self.import_session(arg(0))?
-            }
-            "mcp.list" => {
-                self.need(caps.mcp, "dshr:mcp")?;
-                let servers = self.load_config()?.mcp_servers();
-                Value::Array(
-                    servers
-                        .into_iter()
-                        .map(|server| json!({ "name": server.name, "command": server.command_line, "enabled": server.enabled }))
-                        .collect(),
-                )
-            }
-            "mcp.add" | "mcp.remove" | "mcp.setEnabled" => {
-                self.need(caps.mcp, "dshr:mcp")?;
-                self.need_act()?;
-                let mut config = self.load_config()?;
-                let name = text(0)?;
-                match method {
-                    "mcp.add" => {
-                        let server = arg(1);
-                        let command = server.get("command").and_then(Value::as_str).ok_or("mcp.add: `command` is required")?;
-                        let args: Vec<String> = server
-                            .get("args")
-                            .and_then(Value::as_array)
-                            .map(|args| args.iter().filter_map(Value::as_str).map(str::to_owned).collect())
-                            .unwrap_or_default();
-                        config.add_mcp_server(&name, command, args);
-                    }
-                    "mcp.remove" => config.remove_mcp_server(&name),
-                    _ => config.set_mcp_server_enabled(&name, arg(1).as_bool().unwrap_or(true)),
-                }
-                config.save(&self.paths()).map_err(|error| error.to_string())?;
-                Value::Null
-            }
-            other => return Err(format!("unknown host.dshr method {other}")),
-        };
-        if matches!(
-            method,
-            "config.patch" | "skills.write" | "skills.remove" | "sessions.rename" | "sessions.remove" | "sessions.fork" | "sessions.import"
-        ) || method.starts_with("mcp.") && method != "mcp.list"
-        {
+        let entry = METHODS.iter().find(|entry| entry.name == method).ok_or_else(|| format!("unknown host.dshr method {method}"))?;
+        let values: Vec<Value> = serde_json::from_str(args).map_err(|error| format!("invalid arguments: {error}"))?;
+        if !entry.capabilities.iter().any(|name| self.capabilities.flag(name) == Some(true)) {
+            return Err(format!("this plugin does not declare the `{}` capability in plugin.toml", entry.capabilities[0]));
+        }
+        if entry.mutates {
+            self.need_act()?;
+        }
+        let result = (entry.run)(self, &Args { method, values })?;
+        if entry.mutates {
             tracing::info!(plugin = self.plugin, method, "插件改了宿主的数据");
         }
         // 改了配置文件：告诉主程序重新读（MCP 服务器的增删即时生效）。
-        if (method == "config.patch" || method.starts_with("mcp.") && method != "mcp.list")
+        if entry.config_changed
             && let Some(changed) = crate::app::app_services().config_changed
         {
             changed();
@@ -181,13 +66,16 @@ impl Dshr<'_> {
         Ok(result.to_string())
     }
 
-    fn need_sessions_write(&self) -> Result<(), String> {
-        self.need(self.capabilities.sessions_write, "dshr:sessions:write")?;
-        self.need_act()
-    }
-
     fn load_config(&self) -> Result<Config, String> {
         Config::load(&self.paths()).map_err(|error| format!("cannot read the settings: {error}"))
+    }
+
+    /// 读设置、改、写回。
+    fn edit_config(&self, edit: impl FnOnce(&mut Config)) -> Result<Value, String> {
+        let mut config = self.load_config()?;
+        edit(&mut config);
+        config.save(&self.paths()).map_err(|error| error.to_string())?;
+        Ok(Value::Null)
     }
 
     /// 把 `patch`（JSON 对象）合并进现在的设置，检查合并结果还是合法的设置，再写回 `config.toml`。
@@ -299,6 +187,157 @@ impl Dshr<'_> {
     }
 }
 
+/// 一个 `host.dshr` 方法的参数（脚本传来的 JSON 数组）。
+pub(super) struct Args<'a> {
+    method: &'a str,
+    values: Vec<Value>,
+}
+
+impl Args<'_> {
+    /// 第 `index` 个参数；没给时是 `null`。
+    fn arg(&self, index: usize) -> Value {
+        self.values.get(index).cloned().unwrap_or(Value::Null)
+    }
+
+    fn text(&self, index: usize) -> Result<String, String> {
+        self.values
+            .get(index)
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .ok_or_else(|| format!("{}: argument {} must be a string", self.method, index + 1))
+    }
+
+    fn session_id(&self, index: usize) -> Result<String, String> {
+        let id = self.text(index)?;
+        if crate::manifest::valid_session_id(&id) { Ok(id) } else { Err(format!("invalid session id {id}")) }
+    }
+}
+
+type Run = fn(&Dshr<'_>, &Args<'_>) -> Result<Value, String>;
+
+/// `host.dshr` 上的一个方法。
+///
+/// 加一个方法只要在 [`METHODS`] 里加一项：脚本里的 `host.dshr.<组>.<名字>` 由 `prelude.js` 按这张表自动生成，
+/// 能力、代办检查、日志、重新读设置都由 [`Dshr::call`] 统一处理。用到的能力必须是清单认识的不带参数的能力
+/// （`manifest.rs` 的 `FLAGS`）；新能力要在那里登记，并在设置页给出说明（`ui/src/permissions.rs`）。
+pub(super) struct HostMethod {
+    /// `组.名字`，如 `skills.list`。
+    pub name: &'static str,
+    /// 声明了其中任一能力就能调用（写能力通常也能读）。报错时提示第一个。
+    pub capabilities: &'static [&'static str],
+    /// 改宿主的数据：只在可以代办的场合可用，调用后记日志。
+    pub mutates: bool,
+    /// 改了 `config.toml`：调用后通知主程序重新读。
+    pub config_changed: bool,
+    run: Run,
+}
+
+const fn read(name: &'static str, capabilities: &'static [&'static str], run: Run) -> HostMethod {
+    HostMethod { name, capabilities, mutates: false, config_changed: false, run }
+}
+
+const fn write(name: &'static str, capabilities: &'static [&'static str], run: Run) -> HostMethod {
+    HostMethod { name, capabilities, mutates: true, config_changed: false, run }
+}
+
+/// 改设置文件的方法。
+const fn write_config(name: &'static str, capabilities: &'static [&'static str], run: Run) -> HostMethod {
+    HostMethod { name, capabilities, mutates: true, config_changed: true, run }
+}
+
+const CONFIG_READ: &[&str] = &["dshr:config:read", "dshr:config:write"];
+const CONFIG_WRITE: &[&str] = &["dshr:config:write"];
+const SKILLS: &[&str] = &["dshr:skills"];
+const SESSIONS_READ: &[&str] = &["dshr:sessions:read", "dshr:sessions:write"];
+const SESSIONS_WRITE: &[&str] = &["dshr:sessions:write"];
+const MCP: &[&str] = &["dshr:mcp"];
+
+pub(super) const METHODS: &[HostMethod] = &[
+    read("config.get", CONFIG_READ, |dshr, _| serde_json::to_value(dshr.load_config()?).map_err(|error| error.to_string())),
+    write_config("config.patch", CONFIG_WRITE, |dshr, args| dshr.patch_config(args.arg(0))),
+    read("skills.list", SKILLS, |dshr, _| Ok(dshr.list_skills())),
+    read("skills.read", SKILLS, |dshr, args| {
+        let path = dshr.skill_file(&args.text(0)?)?;
+        match std::fs::read_to_string(&path) {
+            Ok(text) => Ok(Value::String(text)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Value::Null),
+            Err(error) => Err(format!("cannot read the skill: {error}")),
+        }
+    }),
+    write("skills.write", SKILLS, |dshr, args| {
+        let (path, content) = (dshr.skill_file(&args.text(0)?)?, args.text(1)?);
+        if content.len() > MAX_SKILL_BYTES {
+            return Err(format!("the skill is too large (the limit is {MAX_SKILL_BYTES} bytes)"));
+        }
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+        }
+        std::fs::write(&path, content).map_err(|error| format!("cannot write the skill: {error}"))?;
+        Ok(Value::Null)
+    }),
+    write("skills.remove", SKILLS, |dshr, args| {
+        let dir = dshr.skill_file(&args.text(0)?)?.parent().map(Path::to_owned).unwrap_or_default();
+        match std::fs::remove_dir_all(&dir) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error.to_string()),
+            _ => Ok(Value::Null),
+        }
+    }),
+    read("sessions.list", SESSIONS_READ, |dshr, _| Ok(dshr.list_sessions())),
+    read("sessions.read", SESSIONS_READ, |dshr, args| {
+        let last = args.arg(1).get("last").and_then(Value::as_u64).map_or(MAX_EVENTS, |last| last as usize).min(MAX_EVENTS);
+        dshr.read_session(&args.session_id(0)?, last)
+    }),
+    write("sessions.rename", SESSIONS_WRITE, |dshr, args| {
+        dshr_agent::rename_session(&dshr.paths().sessions_dir(), &args.session_id(0)?, &args.text(1)?)
+            .map_err(|error| error.to_string())?;
+        Ok(Value::Null)
+    }),
+    write("sessions.remove", SESSIONS_WRITE, |dshr, args| {
+        dshr_agent::delete_session(&dshr.paths().sessions_dir(), &args.session_id(0)?).map_err(|error| error.to_string())?;
+        Ok(Value::Null)
+    }),
+    write("sessions.fork", SESSIONS_WRITE, |dshr, args| {
+        let turn = args.arg(1).as_u64().ok_or("sessions.fork: the turn must be a number")? as u32;
+        let id = new_session_id();
+        dshr_agent::fork_session(&dshr.paths().sessions_dir(), &args.session_id(0)?, turn, &id).map_err(|error| error.to_string())?;
+        Ok(Value::String(id))
+    }),
+    write("sessions.import", SESSIONS_WRITE, |dshr, args| dshr.import_session(args.arg(0))),
+    read("mcp.list", MCP, |dshr, _| {
+        let servers = dshr.load_config()?.mcp_servers();
+        Ok(Value::Array(
+            servers
+                .into_iter()
+                .map(|server| json!({ "name": server.name, "command": server.command_line, "enabled": server.enabled }))
+                .collect(),
+        ))
+    }),
+    write_config("mcp.add", MCP, |dshr, args| {
+        let server = args.arg(1);
+        let command = server.get("command").and_then(Value::as_str).ok_or("mcp.add: `command` is required")?;
+        let list: Vec<String> = server
+            .get("args")
+            .and_then(Value::as_array)
+            .map(|list| list.iter().filter_map(Value::as_str).map(str::to_owned).collect())
+            .unwrap_or_default();
+        let name = args.text(0)?;
+        dshr.edit_config(|config| config.add_mcp_server(&name, command, list))
+    }),
+    write_config("mcp.remove", MCP, |dshr, args| {
+        let name = args.text(0)?;
+        dshr.edit_config(|config| config.remove_mcp_server(&name))
+    }),
+    write_config("mcp.setEnabled", MCP, |dshr, args| {
+        let (name, enabled) = (args.text(0)?, args.arg(1).as_bool().unwrap_or(true));
+        dshr.edit_config(|config| config.set_mcp_server_enabled(&name, enabled))
+    }),
+];
+
+/// 全部方法名，JSON 数组：`prelude.js` 据此生成 `host.dshr`。
+pub(super) fn method_names() -> String {
+    Value::Array(METHODS.iter().map(|entry| Value::String(entry.name.to_owned())).collect()).to_string()
+}
+
 /// JSON 合并：对象逐键合并，其余直接替换；`null` 删掉这一项。
 fn merge(target: &mut Value, patch: Value) {
     match (target, patch) {
@@ -320,4 +359,38 @@ fn new_session_id() -> String {
     let mut bytes = [0u8; 4];
     let _ = getrandom::fill(&mut bytes);
     format!("{}-{:08x}", time.as_millis(), u32::from_le_bytes(bytes))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::METHODS;
+    use crate::manifest::Capabilities;
+
+    #[test]
+    fn method_table_is_consistent() {
+        let mut names = std::collections::HashSet::new();
+        for entry in METHODS {
+            assert!(names.insert(entry.name), "{} 登记了两次", entry.name);
+            // prelude 按点拆成 host.dshr.<组>.<名字>：每段都要是合法的标识符，组名不能和方法名冲突。
+            assert!(
+                entry.name.split('.').count() >= 2
+                    && entry.name.split('.').all(|part| !part.is_empty() && part.chars().all(|c| c.is_ascii_alphanumeric())),
+                "{} 不是 组.名字 的形式",
+                entry.name
+            );
+            assert!(!entry.capabilities.is_empty(), "{} 没有要求任何能力", entry.name);
+            for capability in entry.capabilities {
+                let declared = Capabilities::parse(&[(*capability).to_owned()]).unwrap_or_else(|error| panic!("{}: {error}", entry.name));
+                assert_eq!(declared.flag(capability), Some(true), "{}: {capability} 不是不带参数的能力", entry.name);
+                // 改宿主数据的方法：声明它的插件的工具要按“交给外部”把关。
+                if entry.mutates {
+                    assert!(declared.acts_for_user(), "{}: 声明 {capability} 的插件没被当作替用户做事", entry.name);
+                }
+            }
+            assert!(!entry.config_changed || entry.mutates, "{} 改了设置却没标成 mutates", entry.name);
+        }
+        for entry in METHODS {
+            assert!(!names.iter().any(|other| other.starts_with(&format!("{}.", entry.name))), "{} 既是方法又是组", entry.name);
+        }
+    }
 }
